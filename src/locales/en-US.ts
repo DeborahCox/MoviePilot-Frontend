@@ -226,6 +226,15 @@ export default {
     },
   },
   subscriptionActivity: {
+    loadDayMore: 'Load more activity for this day',
+    dayEmpty: 'No subscription activity for this day',
+    dayEnd: 'No more subscription activity for this day',
+    legacyPaging: 'Your backend does not support daily viewing. Use the original pagination mode.',
+    useLegacyPaging: 'Use original pagination',
+    specificDate: 'Specific date',
+    dateFilterUpgrade: 'Your backend does not support exact date filtering. Upgrade the backend to use it.',
+    expandAll: 'Expand all',
+    collapseAll: 'Collapse all',
     submissionType: 'Submission type',
     downloadSummary: 'Initial downloads: {initial} · Upgrades: {upgrade} (full-season: {full})',
     downloadType: {
@@ -253,7 +262,6 @@ export default {
     'dateFilter': 'Date range',
     'allEvents': 'All events',
     'recentDays': 'Last {count} days',
-    'allTime': 'All time',
     'today': 'Today',
     'yesterday': 'Yesterday',
     'totalEpisodes': '{count} episodes',
