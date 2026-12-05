@@ -44,7 +44,11 @@ const $toast = useToast()
 // 表单
 const downloaderForm = ref()
 
-const { state: connectionState, run: runConnectionTest, reset: resetConnectionTest } = useConnectionTest({
+const {
+  state: connectionState,
+  run: runConnectionTest,
+  reset: resetConnectionTest,
+} = useConnectionTest({
   category: 'downloader',
   snapshotOf: () => ({
     type: downloaderInfo.value.type,
@@ -88,7 +92,8 @@ async function loadUserOptions() {
       title: user.nickname || user.name,
       value: user.name,
     }))
-  } catch (error) {
+  } catch {
+    // 无权限时静默降级为“不限制用户”，避免打断下载器配置编辑。
     userOptions.value = []
   }
 }

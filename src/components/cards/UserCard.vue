@@ -74,7 +74,7 @@ const avatarLoadError = ref(false)
 
 /** 从 base64 头部识别真实图片格式，后端常把头像误标为 data:image/ico。 */
 function detectImageMimeFromBase64(base64: string): string | undefined {
-  let bytes: number[] = []
+  let bytes: number[]
   try {
     // 只解码头部（16 个 base64 字符 ≈ 12 字节），避免对完整头像做无谓计算。
     const head = atob(base64.replace(/\s/g, '').slice(0, 16))
