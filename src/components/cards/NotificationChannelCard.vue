@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { NotificationConf } from '@/api/types'
+import VDialogCloseBtn from '@/@core/components/DialogCloseBtn.vue'
 import { getLogoUrl } from '@/utils/imageUtils'
 import { useI18n } from 'vue-i18n'
 import { openSharedDialog } from '@/composables/useSharedDialog'
@@ -24,10 +25,21 @@ const props = defineProps({
     type: Array as PropType<NotificationConf[]>,
     required: true,
   },
+  // 共享连接由设置页打开对应资源的编辑器。
+  managed: Boolean,
+  sortable: Boolean,
+  /** 由连接卡片组提供右上角操作。 */
+  hasOuterAction: Boolean,
+  /** 外层实际渲染的操作按钮数量，用于精确预留标题右侧空间。 */
+  outerActionCount: {
+    type: Number,
+    default: undefined,
+  },
+  disabled: Boolean,
 })
 
 // 定义触发的自定义事件
-const emit = defineEmits(['close', 'change', 'done'])
+const emit = defineEmits(['close', 'change', 'done', 'edit'])
 
 // 各通知类型的名称字典
 const notificationTypeNames: { [key: string]: string } = {
@@ -48,6 +60,10 @@ const notificationTypeNames: { [key: string]: string } = {
 
 /** 打开共享通知渠道配置弹窗。 */
 function openNotificationInfoDialog() {
+  if (props.managed) {
+    emit('edit')
+    return
+  }
   openSharedDialog(
     NotificationChannelInfoDialog,
     {
@@ -100,14 +116,37 @@ function onClose() {
 }
 
 const sceneCount = computed(() => props.notification.switchs?.length || 0)
+
+/** 根据外层实际操作按钮数计算标题区右侧留白，避免按钮遮挡标题或产生多余空隙。 */
+const managedActionSpace = computed(() => {
+  if (!props.managed) return undefined
+  if (props.outerActionCount !== undefined) {
+    return props.outerActionCount > 0 ? `${props.outerActionCount * 1.875 + 0.375}rem` : undefined
+  }
+  if (props.hasOuterAction) return '6rem'
+  if (props.sortable) return '4rem'
+  return undefined
+})
 </script>
 
 <template>
   <VCard
+    :tag="managed ? 'button' : 'div'"
+    :type="managed ? 'button' : undefined"
+    :aria-label="managed ? notification.name : undefined"
+    :disabled="disabled"
     variant="flat"
     class="app-card-shell app-card-colorful mp-setting-card mp-setting-card--interactive"
-    :class="{ 'mp-setting-card--inactive': !props.notification.enabled }"
-    :style="{ '--app-card-accent-rgb': accentRgb }"
+    :class="{
+      'mp-setting-card--inactive': !props.notification.enabled,
+      'mp-setting-card--managed-actions': managed && (sortable || hasOuterAction),
+      'mp-setting-card--extra-actions': managed && hasOuterAction,
+      'text-start': managed,
+    }"
+    :style="{
+      '--app-card-accent-rgb': accentRgb,
+      '--channel-card-action-space': managedActionSpace,
+    }"
     @click="openNotificationInfoDialog"
   >
     <div class="mp-setting-card__header">
@@ -124,7 +163,7 @@ const sceneCount = computed(() => props.notification.switchs?.length || 0)
           </span>
         </div>
       </div>
-      <div class="mp-setting-card__actions">
+      <div v-if="!managed" class="mp-setting-card__actions">
         <IconBtn class="mp-setting-card__action cursor-move" :aria-label="t('settingCard.dragSort')" @click.stop>
           <VIcon class="cursor-move" icon="mdi-drag" />
         </IconBtn>
@@ -155,3 +194,10 @@ const sceneCount = computed(() => props.notification.switchs?.length || 0)
     </div>
   </VCard>
 </template>
+
+<style scoped>
+.mp-setting-card--managed-actions .mp-setting-card__heading,
+.mp-setting-card--extra-actions .mp-setting-card__heading {
+  padding-inline-end: var(--channel-card-action-space, 0px);
+}
+</style>

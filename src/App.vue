@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 import { usePreferredReducedMotion } from '@vueuse/core'
 import { useTheme } from 'vuetify'
+import { useToast } from 'vue-toastification'
+import { BROWSER_PUSH_REVOKE_WARNING_EVENT } from '@/utils/browserPush'
 import { ensureRenderComplete, removeEl } from './@core/utils/dom'
 import api from '@/api'
 import { useAuthStore, useGlobalSettingsStore, useUserStore } from '@/stores'
@@ -57,6 +59,8 @@ import {
   getLoginGlassOpticalSettings,
   prepareLoginBackgroundLayer,
   settleLoginBackgroundLayers,
+  shouldDisplayAppBackgroundWallpaper,
+  shouldDisplayMainBackgroundWallpaper,
   type LoginBackgroundLayer,
 } from '@/utils/loginPresentation'
 import {
@@ -149,9 +153,15 @@ const authStore = useAuthStore()
 const userStore = useUserStore()
 const isLogin = computed(() => authStore.token)
 const { requestPermissionAndSync } = useWebPushNotifications(() =>
-  authStore.token && userStore.superUser ? `${userStore.userID}:${authStore.token}` : null,
+  authStore.token && userStore.userID > 0 ? { account: String(userStore.userID), token: authStore.token } : null,
 )
 provide(WEB_PUSH_PERMISSION_REQUEST_KEY, requestPermissionAndSync)
+const browserPushToast = useToast()
+const { t: translateBrowserPush } = useI18n()
+function showBrowserPushRevocationWarning() {
+  browserPushToast.warning(translateBrowserPush('notification.webpush.revocationUnconfirmed'))
+}
+window.addEventListener(BROWSER_PUSH_REVOKE_WARNING_EVENT, showBrowserPushRevocationWarning)
 const route = useRoute()
 const router = useRouter()
 const { initializePWA } = usePWA()
@@ -206,10 +216,17 @@ const allowsBackgroundRotation = computed(
     ),
 )
 const isGlassTheme = computed(() => globalTheme.name.value === 'glass')
+const isDarkTheme = computed(() => globalTheme.current.value.dark)
 const effectiveGlassSettings = useEffectiveGlassSettings()
 const isInitialRouteReady = ref(false)
-const isBackdropTheme = computed(() => isGlassTheme.value)
 const isLoginWallpaperRoute = computed(() => !isLogin.value && route.path === LOGIN_WALLPAPER_ROUTE)
+const shouldShowMainBackgroundWallpaper = computed(() =>
+  shouldDisplayMainBackgroundWallpaper({
+    isAuthenticated: Boolean(isLogin.value),
+    isDarkTheme: isDarkTheme.value,
+    isGlassTheme: isGlassTheme.value,
+  }),
+)
 const loginVisualProfile = computed(() => (isGlassTheme.value ? 'glass' : 'plain'))
 const loginGlassSettings = computed(() =>
   getLoginGlassOpticalSettings({
@@ -256,10 +273,15 @@ const opticalTransmissionStrength = computed(() =>
     : effectiveGlassSettings.value.glassTransmissionStrength,
 )
 const shouldUseGlassBackgroundTreatment = computed(
-  () => isGlassTheme.value && (Boolean(isLogin.value) || isLoginWallpaperRoute.value),
+  () => isGlassTheme.value && (shouldShowMainBackgroundWallpaper.value || isLoginWallpaperRoute.value),
 )
-const shouldLoadBackgroundImages = computed(
-  () => isBackdropTheme.value && (isLoginWallpaperRoute.value || Boolean(isLogin.value)),
+const shouldLoadBackgroundImages = computed(() =>
+  shouldDisplayAppBackgroundWallpaper({
+    isAuthenticated: Boolean(isLogin.value),
+    isDarkTheme: isDarkTheme.value,
+    isGlassTheme: isGlassTheme.value,
+    isLoginRoute: isLoginWallpaperRoute.value,
+  }),
 )
 const activeBackgroundImage = computed(() =>
   shouldLoadBackgroundImages.value ? (backgroundImages.value[activeImageIndex.value] ?? '') : '',
@@ -936,7 +958,7 @@ async function loadBackgroundImages(loadVersion: number, retryCount = 0) {
   }
 }
 
-// 玻璃材质开关与已保存的壁纸来源共用加载代次，切回平面或关闭壁纸时立即撤销可见层和在途提交
+// 主题明暗、玻璃材质与已保存的壁纸来源共用加载代次，切换为不展示壁纸的主题或关闭壁纸时立即撤销可见层和在途提交
 watch(
   [
     shouldLoadBackgroundImages,
@@ -1028,6 +1050,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener(BROWSER_PUSH_REVOKE_WARNING_EVENT, showBrowserPushRevocationWarning)
   // 清除背景轮换定时器
   stopBackgroundLoading()
   clearBackgroundRotationGrace()
@@ -1208,10 +1231,10 @@ onUnmounted(() => {
 .background-container.is-glass-theme .background-image.active::after,
 .background-container.is-glass-theme .background-image.previous::after {
   background:
-    radial-gradient(circle at 50% 18%, transparent 24%, rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 12%) 100%),
+    radial-gradient(circle at 50% 18%, transparent 24%, rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 12%) 100%),
     linear-gradient(
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 10%) 0%,
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 30%) 100%
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 10%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 30%) 100%
     );
 }
 
@@ -1227,10 +1250,10 @@ html[data-glass-appearance='tinted'] .background-container.is-glass-theme .backg
 html[data-glass-appearance='tinted'] .background-container.is-glass-theme .background-image.active::after,
 html[data-glass-appearance='tinted'] .background-container.is-glass-theme .background-image.previous::after {
   background:
-    radial-gradient(circle at 50% 18%, transparent 22%, rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 14%) 100%),
+    radial-gradient(circle at 50% 18%, transparent 22%, rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 14%) 100%),
     linear-gradient(
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 10%) 0%,
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 32%) 100%
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 10%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 32%) 100%
     ),
     rgba(var(--glass-material-accent-rgb), 3%);
 }
@@ -1248,10 +1271,10 @@ html[data-glass-appearance='frosted'] .background-container.is-glass-theme .back
 html[data-glass-appearance='frosted'] .background-container.is-glass-theme .background-image.previous::after {
   background:
     linear-gradient(
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 24%) 0%,
-      rgba(var(--glass-wallpaper-shade-rgb, 6, 10, 19), 48%) 100%
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 24%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 48%) 100%
     ),
-    rgba(var(--glass-material-rgb, 28, 28, 30), 8%);
+    rgba(var(--glass-material-rgb, 13, 14, 17), 8%);
 }
 
 // 浅色玻璃保持壁纸原貌，材质调色发生在玻璃内部；滤镜挂在图层节点以同时覆盖 CORS 与非 CORS 壁纸

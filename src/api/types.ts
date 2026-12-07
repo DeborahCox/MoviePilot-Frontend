@@ -205,6 +205,10 @@ export interface Subscribe {
   // 最后更新时间
   last_update: string
   // 订阅用户
+  /** 旧记录需管理员核对，旧版后端不提供此字段。 */
+  ownership_pending?: boolean
+  /** 本次归属确认使用的旧记录版本。 */
+  ownership_revision?: string | null
   username: string
   // 订阅站点
   sites: number[]
@@ -2399,6 +2403,8 @@ export interface NotificationSwitchConf {
   type: string
   // 通知范围 all/user/admin
   action: string
+  /** 找不到操作用户时跳过个人通知，或兼容旧版回退管理员。 */
+  missing_user?: 'admin' | 'skip'
 }
 
 // 存储配置
@@ -2910,8 +2916,18 @@ export interface TransferQueue {
 export interface TransferQueuePage {
   items: TransferQueue[]
   total: number
+  // 尚未载入内存队列但仍在数据库中等待恢复整理的持久任务数量
+  pending_total?: number
   page: number
   count: number
+}
+
+// 批量停止整理队列接口返回的执行摘要。
+export interface TransferQueueClearData {
+  // 本次已取消的等待中或待恢复任务数量
+  cancelled: number
+  // 已发送停止信号的运行中任务数量
+  stopping: number
 }
 
 // 人工复核允许管理员判定 durable 整理步骤的外部执行结果。
