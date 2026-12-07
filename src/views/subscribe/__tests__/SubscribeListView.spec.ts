@@ -235,7 +235,7 @@ interface RenderListOptions {
     SubscriptionBatchStatus[] | ((url: URL) => SubscriptionBatchStatus[] | Promise<SubscriptionBatchStatus[]>)
   batchStatus?: number
   onBatchRequest?: (url: URL) => void
-  historyResponse?: Subscribe[]
+  historyResponse?: Subscribe[] | ((url: URL) => Subscribe[] | Promise<Subscribe[]>)
   onHistoryRequest?: (url: URL) => void
   keyword?: string
   listResponse?: Subscribe[] | ((url: URL) => Subscribe[] | Promise<Subscribe[]>)
@@ -410,6 +410,75 @@ describe('SubscribeListView loading and filtering', () => {
     expect(historyRequested.mock.calls[0][0].searchParams.get('page')).toBe('1')
     expect(historyRequested.mock.calls[0][0].searchParams.get('count')).toBe('30')
     expect(screen.getByText(/已完成的历史/)).toBeInTheDocument()
+  })
+
+  it('adds newly archived history on silent refresh without dropping loaded items', async () => {
+    const historyRequested = vi.fn()
+    const initial = [
+      movie(10, 'Earlier history', { date: '2026-08-01T00:00:00+00:00' }),
+      movie(11, 'Older history', { date: '2026-07-01T00:00:00+00:00' }),
+    ]
+    const archived = movie(12, 'Just archived', { date: '2026-11-28T23:04:44+00:00' })
+    const { rerender } = await renderList({
+      historyResponse: sequenceResponse([initial, [archived, ...initial]]),
+      onHistoryRequest: historyRequested,
+    })
+
+    expect(await screen.findByText('Earlier history')).toBeInTheDocument()
+    expect(historyRequested).toHaveBeenCalledTimes(1)
+
+    // 切走再切回 tab 触发 useKeepAliveRefresh 的静默刷新。
+    await rerender({ active: false })
+    await rerender({ active: true })
+
+    await waitFor(() => expect(screen.getByText('Just archived')).toBeInTheDocument())
+    expect(screen.getByText('Earlier history')).toBeInTheDocument()
+    expect(screen.getByText('Older history')).toBeInTheDocument()
+    expect(screen.getAllByText('Earlier history')).toHaveLength(1)
+    expect(historyRequested).toHaveBeenCalledTimes(2)
+    expect((historyRequested.mock.calls[1][0] as URL).searchParams.get('page')).toBe('1')
+  })
+
+  it('keeps loaded history pages intact during a silent refresh', async () => {
+    const firstPage = Array.from({ length: 30 }, (_, index) => movie(100 + index, `Page one ${index}`))
+    const secondPage = [movie(200, 'Page two item')]
+    const updatedFirstPage = [movie(300, 'Freshly archived'), ...firstPage]
+    const { rerender } = await renderList({
+      historyResponse: sequenceResponse([firstPage, secondPage, updatedFirstPage]),
+    })
+
+    expect(await screen.findByText('Page one 0')).toBeInTheDocument()
+    await fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
+    expect(await screen.findByText('Page two item')).toBeInTheDocument()
+
+    await rerender({ active: false })
+    await rerender({ active: true })
+
+    expect(await screen.findByText('Freshly archived')).toBeInTheDocument()
+    expect(screen.getByText('Page one 0')).toBeInTheDocument()
+    expect(screen.getByText('Page two item')).toBeInTheDocument()
+  })
+
+  it('refreshes history on the idle poll timer even when batches do not change', async () => {
+    vi.useFakeTimers()
+    const historyRequested = vi.fn()
+    await renderList({
+      historyResponse: sequenceResponse([
+        [movie(10, 'History before archive')],
+        [movie(11, 'History after archive'), movie(10, 'History before archive')],
+      ]),
+      onHistoryRequest: historyRequested,
+    })
+    await flushAsync()
+    expect(historyRequested).toHaveBeenCalledTimes(1)
+
+    // 批次保持空闲，不会触发列表刷新；只有 history 的独立轮询应当补进新归档项。
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushAsync()
+
+    expect(historyRequested).toHaveBeenCalledTimes(2)
+    expect(await screen.findByText('History after archive')).toBeInTheDocument()
+    expect(screen.getByText('History before archive')).toBeInTheDocument()
   })
 
   it('shows batch progress and sends cancellation to the stable batch endpoint', async () => {

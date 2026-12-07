@@ -257,13 +257,15 @@ export function subscribeFilesHandler(
 
 export function subscribeHistoryHandler(
   type: SubscribeMediaType,
-  response: Subscribe[] = [],
+  response: Subscribe[] | ((url: URL) => Subscribe[] | Promise<Subscribe[]>) = [],
   status = 200,
   onRequest: (url: URL) => void | Promise<void> = () => {},
 ) {
   return http.get(subscribeApiUrls.historyByType(type), async ({ request }) => {
-    await onRequest(new URL(request.url))
-    return dataResponse(response as unknown as JsonBodyType, status)
+    const url = new URL(request.url)
+    await onRequest(url)
+    const body = typeof response === 'function' ? await response(url) : response
+    return dataResponse(body as unknown as JsonBodyType, status)
   })
 }
 

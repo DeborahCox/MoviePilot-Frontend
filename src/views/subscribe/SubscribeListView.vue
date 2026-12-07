@@ -27,6 +27,8 @@ import {
 
 const SubscribeHistoryDialog = defineAsyncComponent(() => import('@/components/dialog/SubscribeHistoryDialog.vue'))
 const ACTIVE_CARD_REFRESH_INTERVAL_MS = 15_000
+// 历史归档与批次状态无关，单独按固定间隔增量拉取，避免新完成项长期停留在旧快照。
+const HISTORY_REFRESH_INTERVAL_MS = 15_000
 
 // 国际化
 const { t } = useI18n()
@@ -96,6 +98,7 @@ const loading = ref(false)
 const loadError = ref(false)
 let initialSubscriptionOpened = false
 let lastSubscriptionRequestAt = Number.NEGATIVE_INFINITY
+let lastHistoryRequestAt = Number.NEGATIVE_INFINITY
 let subscriptionRequest: Promise<void> | undefined
 let pendingSubscriptionRefreshContext: KeepAliveRefreshContext | undefined
 
@@ -531,6 +534,7 @@ async function requestHistory({ reset = true } = {}) {
   if (!props.type) return
 
   historyLoading.value = true
+  lastHistoryRequestAt = Date.now()
   if (reset) {
     historyPage.value = 1
     historyHasMore.value = true
@@ -562,14 +566,53 @@ function loadMoreHistory() {
   void requestHistory({ reset: false })
 }
 
+/**
+ * 静默刷新只补充最新归档的历史条目，不重置分页状态。
+ * 后端按日期倒序返回第一页，新归档项会出现在列表头部；已加载的分页保持原样，
+ * 避免 2.5s 轮询 / 页面重新可见时把用户正在浏览的历史区块清空。
+ */
+async function refreshHistoryIncrement() {
+  if (historyLoading.value || !props.type) return
+  // 列表为空说明首次加载尚未拿到历史（或此前失败），交给完整加载处理。
+  if (historyList.value.length === 0) {
+    void requestHistory()
+    return
+  }
+
+  historyLoading.value = true
+  lastHistoryRequestAt = Date.now()
+  try {
+    const pageData = await api.get<Subscribe[]>(`subscribe/history/${props.type}`, {
+      params: { page: 1, count: HISTORY_PAGE_SIZE },
+      feedback: 'silent',
+    })
+    const existing = new Set(historyList.value.map(item => item.id))
+    const freshItems = pageData.filter(item => !existing.has(item.id)).map(item => ({ ...item, _fromHistory: true }))
+    if (freshItems.length > 0) {
+      // 新项放到最前面，历史卡片按归档时间倒序展示。
+      historyList.value = [...freshItems, ...historyList.value]
+    }
+    // 刻意不动 historyPage / historyHasMore：静默刷新不得影响「加载更多」状态。
+  } catch (error) {
+    if (isCancelledRequest(error)) return
+    console.error(error)
+  } finally {
+    historyLoading.value = false
+  }
+}
+
 // 获取订阅列表；批次状态使用独立错误边界，不参与列表成功判定。
 async function requestSubscriptions(context: KeepAliveRefreshContext = {}) {
   const showLoading = !context.silent || !isRefreshed.value
   const isInitialLoad = !isRefreshed.value
   lastSubscriptionRequestAt = Date.now()
 
-  // 历史只在首次或显式刷新时重载；15 秒静默轮询不得清掉已加载的分页。
-  if (isInitialLoad || context.silent !== true) void requestHistory()
+  // 首次/显式刷新完整重载历史；静默刷新只增量补充新归档项，不清掉已加载分页。
+  if (isInitialLoad || context.silent !== true) {
+    void requestHistory()
+  } else {
+    void refreshHistoryIncrement()
+  }
 
   try {
     if (showLoading) {
@@ -734,6 +777,15 @@ async function runExecutionPoll() {
     Date.now() - lastSubscriptionRequestAt >= ACTIVE_CARD_REFRESH_INTERVAL_MS
   if (!isUnmounted && props.active && !document.hidden && (batchChanged || cardRefreshDue)) {
     void fetchSubscriptions({ silent: true })
+  }
+  // 归档与批次无关：批次静默时仍按固定间隔补一次最新历史，不影响已加载分页。
+  if (
+    !isUnmounted &&
+    props.active &&
+    !document.hidden &&
+    Date.now() - lastHistoryRequestAt >= HISTORY_REFRESH_INTERVAL_MS
+  ) {
+    void refreshHistoryIncrement()
   }
   scheduleExecutionPoll()
 }
