@@ -33,11 +33,14 @@ import { isNullOrEmptyObject } from '@/@core/utils'
 import { useUserStore } from '@/stores'
 import { useTheme } from 'vuetify'
 import { useI18n } from 'vue-i18n'
+import { useMediaQuery } from '@vueuse/core'
 import { buildUserPermissionContext, hasPermission } from '@/utils/permission'
 import { useGlobalSettingsStore } from '@/stores'
 import { openMediaServerItem, openDoubanApp } from '@/utils/appDeepLink'
 import { openSharedDialog } from '@/composables/useSharedDialog'
 import { getDisplayImageUrl } from '@/utils/imageUtils'
+import { clearContentBackdrop, setContentBackdrop } from '@/composables/useContentBackdrop'
+import type { ContentBackdropKind } from '@/composables/useContentBackdrop'
 import {
   getMediaSubscribeId,
   getMediaSubscribeIdentity,
@@ -891,6 +894,40 @@ const getBackdropUrl: Ref<string> = computed(() => {
   return getDisplayImageUrl(url, globalSettings.GLOBAL_IMAGE_CACHE)
 })
 
+// 背景取景随断点下移：桌面多留上方空间，中屏与移动端更早避开五官。
+const isDesktopViewport = useMediaQuery('(min-width: 1280px)')
+const isTabletViewport = useMediaQuery('(min-width: 768px)')
+const backdropPosition = computed(() => {
+  if (isDesktopViewport.value) return 'center 28%'
+  if (isTabletViewport.value) return 'center 26%'
+  return 'center 24%'
+})
+
+// 深色玻璃下背景带由 App 外壳的满铺大海报接管；同一张图两层同屏会因 cover 缩放不同而错位。
+const usesFullBleedBackdrop = computed(() => isGlassTheme.value && theme.current.value.dark)
+
+// 有横版剧照用剧照满铺；没有则退回竖版海报（走更强的模糊，避免裁得很难看）。
+const contentBackdropSource = computed(() => getBackdropUrl.value || getPosterUrl.value)
+const contentBackdropKind = computed<ContentBackdropKind>(() => (getBackdropUrl.value ? 'backdrop' : 'poster'))
+// 记住本实例注册过的 URL：路由切换时新页面会先挂载并注册，旧页面的卸载只能清自己那张。
+let registeredBackdropUrl = ''
+watch(
+  contentBackdropSource,
+  url => {
+    if (url) {
+      registeredBackdropUrl = url
+      setContentBackdrop(url, contentBackdropKind.value)
+      return
+    }
+    clearContentBackdrop(registeredBackdropUrl)
+    registeredBackdropUrl = ''
+  },
+  { immediate: true },
+)
+// 页面可能被 keep-alive：停用与卸载都要交还背景，避免上一个详情页的图留在别的路由上。
+onDeactivated(() => clearContentBackdrop(registeredBackdropUrl))
+onUnmounted(() => clearContentBackdrop(registeredBackdropUrl))
+
 // 获取发行国家名称
 const getProductionCountries = computed(() => {
   return mediaDetail.value.production_countries?.map(country => country.name)
@@ -1360,11 +1397,17 @@ useNativePageHeader({
       'media-detail-glass': isGlassTheme,
     }"
   >
-    <template v-if="getBackdropUrl || getPosterUrl">
-      <div class="vue-media-back vue-media-back-image absolute left-0 top-0 w-full h-96">
-        <VImg class="h-96" position="top" :src="getBackdropUrl || getPosterUrl" cover />
+    <template v-if="(getBackdropUrl || getPosterUrl) && !usesFullBleedBackdrop">
+      <div
+        aria-hidden="true"
+        class="vue-media-back vue-media-back-image absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      >
+        <VImg class="h-64 md:h-72 xl:h-80" :position="backdropPosition" :src="getBackdropUrl || getPosterUrl" cover />
       </div>
-      <div class="vue-media-back vue-media-back-overlay absolute left-0 top-0 w-full h-96" />
+      <div
+        aria-hidden="true"
+        class="vue-media-back vue-media-back-overlay absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      />
     </template>
     <div class="media-page">
       <div class="media-header">
@@ -2211,19 +2254,19 @@ useNativePageHeader({
 }
 
 .vue-media-back {
-  --media-backdrop-edge-opacity: 1;
+  --media-backdrop-edge-opacity: 0.9;
 
   z-index: 0;
   pointer-events: none;
   background-image:
     linear-gradient(
       180deg,
-      rgba(var(--v-theme-background), 0) 50%,
+      rgba(var(--v-theme-background), 0) 32%,
       rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
     ),
     linear-gradient(
       0deg,
-      rgba(var(--v-theme-background), 0) 80%,
+      rgba(var(--v-theme-background), 0) 64%,
       rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
     ),
     linear-gradient(
@@ -2241,25 +2284,6 @@ useNativePageHeader({
 
 .vue-media-back-image {
   background-image: none;
-}
-
-.media-detail-glass .vue-media-back-overlay {
-  display: none;
-}
-
-.media-detail-glass .vue-media-back-image {
-  mask-image:
-    linear-gradient(to bottom, transparent 0%, #000 16%, #000 58%, transparent 100%),
-    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  mask-composite: intersect;
-  -webkit-mask-image:
-    linear-gradient(to bottom, transparent 0%, #000 16%, #000 58%, transparent 100%),
-    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  -webkit-mask-composite: source-in;
-}
-
-.media-detail-glass .vue-media-back-image {
-  opacity: 0.88;
 }
 
 .media-page {
@@ -2336,6 +2360,14 @@ useNativePageHeader({
   }
 }
 
+/* 满铺大海报压暗后，用「分离」而不是「加亮」让顶部信息区成为唯一焦点；不改尺寸，零 reflow。 */
+.media-detail-glass .media-poster {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 30px 60px -18px rgba(0, 0, 0, 0.72),
+    0 10px 22px -10px rgba(0, 0, 0, 0.5);
+}
+
 .media-status-badge {
   display: inline-flex;
   align-items: center;
@@ -2379,11 +2411,18 @@ useNativePageHeader({
   }
 }
 
+/* 满铺大海报压暗后，用「分离」而不是「加亮」让顶部信息区成为唯一焦点；不改尺寸，零 reflow。 */
+.media-detail-glass .media-title {
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 8px 26px rgba(0, 0, 0, 0.42);
+}
+
 // 浅色玻璃下媒体标题与次操作按钮可能压在深色壁纸或剧照上，补充贴合字形柔光与亮托底确保对比度。
 :global(html[data-theme='glass'][data-glass-color-scheme='light'] .media-detail-glass .media-title) {
   text-shadow:
-    0 1px 10px rgba(255, 255, 255, 0.8),
-    0 0 22px rgba(255, 255, 255, 0.56);
+    0 1px 8px rgba(0, 0, 0, 0.3),
+    0 0 1px rgba(255, 255, 255, 0.4);
 }
 
 :global(

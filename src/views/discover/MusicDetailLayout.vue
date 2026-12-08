@@ -3,6 +3,8 @@ import { useGlobalSettingsStore } from '@/stores'
 import { getDisplayImageUrl } from '@/utils/imageUtils'
 import { useTheme } from 'vuetify'
 import { useNativePageHeader } from '@/native/page'
+import { useMediaQuery } from '@vueuse/core'
+import { clearContentBackdrop, setContentBackdrop } from '@/composables/useContentBackdrop'
 
 // 音乐详情体系（单曲、专辑、艺术家）共用的头部与背景布局
 const props = defineProps({
@@ -37,9 +39,41 @@ const displayCover = computed(() =>
 )
 const showCover = computed(() => Boolean(displayCover.value) && !imageLoadError.value)
 
+// 背景取景随断点下移，与影视详情页保持一致。
+const isDesktopViewport = useMediaQuery('(min-width: 1280px)')
+const isTabletViewport = useMediaQuery('(min-width: 768px)')
+const backdropPosition = computed(() => {
+  if (isDesktopViewport.value) return 'center 28%'
+  if (isTabletViewport.value) return 'center 26%'
+  return 'center 24%'
+})
+
 watch(displayCover, () => {
   imageLoadError.value = false
 })
+
+// 深色玻璃下背景带由 App 外壳的满铺大海报接管；同一张图两层同屏会因 cover 缩放不同而错位。
+const usesFullBleedBackdrop = computed(() => isGlassTheme.value && theme.current.value.dark)
+
+// 专辑封面 1:1、艺人头像是纵向图，都按方图满铺；方图裁成横向会失真，交给 App 侧加模糊。
+// 记住本实例注册过的 URL：路由切换时新页面会先挂载并注册，旧页面的卸载只能清自己那张。
+let registeredBackdropUrl = ''
+watch(
+  displayCover,
+  url => {
+    if (url) {
+      registeredBackdropUrl = url
+      setContentBackdrop(url, 'square')
+      return
+    }
+    clearContentBackdrop(registeredBackdropUrl)
+    registeredBackdropUrl = ''
+  },
+  { immediate: true },
+)
+// 页面可能被 keep-alive：停用与卸载都要交还背景，避免上一个详情页的图留在别的路由上。
+onDeactivated(() => clearContentBackdrop(registeredBackdropUrl))
+onUnmounted(() => clearContentBackdrop(registeredBackdropUrl))
 </script>
 
 <template>
@@ -49,11 +83,17 @@ watch(displayCover, () => {
       'music-detail-glass': isGlassTheme,
     }"
   >
-    <template v-if="showCover">
-      <div class="vue-music-back vue-music-back-image absolute left-0 top-0 w-full h-96">
-        <VImg class="h-96" position="top" :src="displayCover" cover />
+    <template v-if="showCover && !usesFullBleedBackdrop">
+      <div
+        aria-hidden="true"
+        class="vue-music-back vue-music-back-image absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      >
+        <VImg class="h-64 md:h-72 xl:h-80" :position="backdropPosition" :src="displayCover" cover />
       </div>
-      <div class="vue-music-back vue-music-back-overlay absolute left-0 top-0 w-full h-96" />
+      <div
+        aria-hidden="true"
+        class="vue-music-back vue-music-back-overlay absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      />
     </template>
     <div class="music-page">
       <div class="music-header">
@@ -100,30 +140,36 @@ watch(displayCover, () => {
 
 <style lang="scss" scoped>
 .vue-music-back {
+  --media-backdrop-edge-opacity: 0.9;
+
   z-index: 0;
   background-image:
-    linear-gradient(180deg, rgba(var(--v-theme-background), 0) 50%, rgba(var(--v-theme-background), 1) 100%),
-    linear-gradient(0deg, rgba(var(--v-theme-background), 0) 80%, rgba(var(--v-theme-background), 1) 100%),
-    linear-gradient(90deg, rgba(var(--v-theme-background), 0) 50%, rgba(var(--v-theme-background), 1) 100%),
-    linear-gradient(270deg, rgba(var(--v-theme-background), 0) 50%, rgba(var(--v-theme-background), 1) 100%);
+    linear-gradient(
+      180deg,
+      rgba(var(--v-theme-background), 0) 32%,
+      rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
+    ),
+    linear-gradient(
+      0deg,
+      rgba(var(--v-theme-background), 0) 64%,
+      rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(var(--v-theme-background), 0) 50%,
+      rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
+    ),
+    linear-gradient(
+      270deg,
+      rgba(var(--v-theme-background), 0) 50%,
+      rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
+    );
   margin-block-start: calc(-70px - env(safe-area-inset-top));
   pointer-events: none;
 }
 
 .vue-music-back-image {
   background-image: none;
-}
-
-.music-detail-glass .vue-music-back-overlay {
-  display: none;
-}
-
-.music-detail-glass .vue-music-back-image {
-  mask-composite: intersect;
-  mask-image:
-    linear-gradient(to bottom, transparent 0%, #000 16%, #000 58%, transparent 100%),
-    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  opacity: 0.82;
 }
 
 .music-page {
@@ -153,6 +199,15 @@ watch(displayCover, () => {
   box-shadow: var(--glass-shadow);
 }
 
+/* 音乐头部本身是玻璃卡，不需要标题托底（卡内加暗底会与玻璃材质打架），只把边缘提到「清楚」。 */
+:global(html:not([data-glass-color-scheme='light'])) .music-detail-glass .music-header {
+  border-color: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 24px 56px -22px rgba(0, 0, 0, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.14);
+}
+
 /* 外层头部已采样玻璃背景，内部无图占位卡不再二次叠加 backdrop-filter。 */
 .music-detail-glass .music-header .music-poster-placeholder {
   -webkit-backdrop-filter: none !important;
@@ -170,6 +225,13 @@ watch(displayCover, () => {
 
 .music-poster--rounded {
   border-radius: 50%;
+}
+
+.music-detail-glass .music-poster {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 24px 60px -16px rgba(0, 0, 0, 0.55),
+    0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .music-poster-placeholder {

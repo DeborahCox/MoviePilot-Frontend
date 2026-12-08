@@ -1,0 +1,164 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { cwd } from 'node:process'
+import {
+  activateLoginBackgroundLayer,
+  createLoginBackgroundLayers,
+  prepareLoginBackgroundLayer,
+  settleLoginBackgroundLayers,
+} from '@/utils/loginPresentation'
+import type { LoginBackgroundLayer } from '@/utils/loginPresentation'
+import { describe, expect, it } from 'vitest'
+
+// 源文件统一按 LF 归一，避免不同 checkout 的行尾差异让字节级断言假失败。
+const appSource = readFileSync(resolve(cwd(), 'src/App.vue'), 'utf8').replace(/\r\n/gu, '\n')
+
+/** 截取两个锚点之间的源码片段，锚点缺失时抛错而不是静默返回空串。 */
+function sliceBetween(startAnchor: string, endAnchor: string) {
+  const start = appSource.indexOf(startAnchor)
+  const end = appSource.indexOf(endAnchor, start + startAnchor.length)
+  expect(start).toBeGreaterThanOrEqual(0)
+  expect(end).toBeGreaterThan(start)
+
+  return appSource.slice(start, end)
+}
+
+const crossfadeSceneSource = sliceBetween('function crossfadeBackgroundScene(', '// 切换期保留上一张背景的渲染状态')
+const commitWatchSource = sliceBetween('function revertContentBackdropScene()', '// 壁纸晚于详情页图就绪时补一次回退')
+const activateBackgroundImageSource = sliceBetween(
+  'function activateBackgroundImage(',
+  'let contentBackdropCommitToken',
+)
+
+describe('App 详情页满铺背景的交叉淡化', () => {
+  it('不再用详情页图重建整个背景层，改为复用既有双槽位', () => {
+    // 旧实现直接 createLoginBackgroundLayers(contentBackdropUrl.value) 重建图层，
+    // 新图在解码前就进入可见层，露出容器底色形成黑闪。
+    expect(appSource).not.toContain('createLoginBackgroundLayers(contentBackdropUrl')
+    expect(appSource).not.toContain('createLoginBackgroundLayers(contentBackdropKind')
+    expect(appSource).toContain('backgroundLayers.value = prepareLoginBackgroundLayer(')
+    expect(appSource).toContain('backgroundLayers.value = activateLoginBackgroundLayer(')
+    expect(appSource).toContain('backgroundLayers.value = settleLoginBackgroundLayers(')
+
+    const renderedLayers = sliceBetween('const renderedBackgroundLayers = computed(', 'const getOpticalBackgroundImage')
+    expect(renderedLayers).toContain('backgroundLayers.value')
+    expect(renderedLayers).not.toContain('createLoginBackgroundLayers')
+  })
+
+  it('新图先进隐藏槽位，下一帧才交换职责，settle 时长与传入值一致', () => {
+    const prepareIndex = crossfadeSceneSource.indexOf('prepareLoginBackgroundLayer(')
+    const frameIndex = crossfadeSceneSource.indexOf('requestAnimationFrame(')
+    const activateIndex = crossfadeSceneSource.indexOf('activateLoginBackgroundLayer(')
+    // 槽位归位与过渡收尾各有一处 settle，这里取收尾那次（在 rAF 之后）。
+    const settleIndex = crossfadeSceneSource.lastIndexOf('settleLoginBackgroundLayers(')
+
+    expect(prepareIndex).toBeGreaterThanOrEqual(0)
+    expect(frameIndex).toBeGreaterThan(prepareIndex)
+    // 交换职责必须发生在下一帧，否则隐藏槽位还没绘制过，CSS 过渡不会从 opacity 0 起步。
+    expect(activateIndex).toBeGreaterThan(frameIndex)
+    expect(settleIndex).toBeGreaterThan(activateIndex)
+    expect(crossfadeSceneSource).toContain('contentCrossfadeDuration.value = `${durationMs}ms`')
+    expect(crossfadeSceneSource).toContain('}, durationMs)')
+    // 打断在途过渡时先归位出 standby 槽位，否则新图无处安放会直接不切。
+    expect(crossfadeSceneSource).toContain('settleLoginBackgroundLayers(backgroundLayers.value)')
+  })
+
+  it('先 await preloadImage 成功再提交可见图，失败则保持当前场景', () => {
+    const readyIndex = commitWatchSource.indexOf('const ready = await preloadImage(url)')
+    const commitIndex = commitWatchSource.indexOf('committedContentBackdrop.value = url')
+    expect(readyIndex).toBeGreaterThanOrEqual(0)
+    expect(commitIndex).toBeGreaterThan(readyIndex)
+    // 解码失败直接 return，绝不能把空图写进可见状态。
+    expect(commitWatchSource).toContain('if (!ready) return')
+    // 迟到的预载结果要能被新一次切换作废。
+    expect(commitWatchSource).toContain('if (token !== contentBackdropCommitToken) return')
+  })
+
+  it('详情页之间跳转的注册空窗期不退回壁纸', () => {
+    expect(commitWatchSource).toContain(
+      'if (!url && isContentFocusRoute.value && isGlassTheme.value && isDarkTheme.value) return',
+    )
+    // 没有可用壁纸时保持现状，而不是切到空背景。
+    expect(commitWatchSource).toContain('if (!wallpaperUrl) return')
+  })
+
+  it('双向切换都用 3000ms，壁纸轮播仍是 1500ms', () => {
+    expect(appSource).toContain('const BACKGROUND_CROSSFADE_DURATION_MS = 1500')
+    expect(appSource).toContain('const CONTENT_BACKDROP_CROSSFADE_DURATION_MS = 3000')
+    expect(appSource).toContain('crossfadeBackgroundScene(url, CONTENT_BACKDROP_CROSSFADE_DURATION_MS)')
+    expect(appSource).toContain('crossfadeBackgroundScene(wallpaperUrl, CONTENT_BACKDROP_CROSSFADE_DURATION_MS)')
+    // 过渡时长靠自定义属性下发，不能把全局 1.5s 写死。
+    expect(appSource).toContain(':style="{ \'--background-crossfade-duration\': contentCrossfadeDuration }"')
+    expect(appSource).toContain('transition: opacity var(--background-crossfade-duration, 1.5s) ease;')
+    expect(appSource).not.toContain('transition: opacity 1.5s ease;')
+  })
+
+  it('轮播与重置都不得打断详情页满铺场景', () => {
+    expect(activateBackgroundImageSource).toContain('if (contentBackdropSceneActive.value) return')
+    expect(activateBackgroundImageSource.indexOf('if (contentBackdropSceneActive.value) return')).toBeLessThan(
+      activateBackgroundImageSource.indexOf('if (nextIndex === activeImageIndex.value) return'),
+    )
+
+    const resetSource = sliceBetween('function resetBackgroundCrossfade()', 'function crossfadeBackgroundScene(')
+    expect(resetSource).toContain('if (contentBackdropSceneActive.value) return')
+    expect(resetSource.indexOf('if (contentBackdropSceneActive.value) return')).toBeLessThan(
+      resetSource.indexOf('createLoginBackgroundLayers('),
+    )
+  })
+
+  it('容器在场景生效期间保持挂载，不会因为壁纸列表为空被卸载', () => {
+    expect(appSource).toContain(
+      'v-if="(shouldLoadBackgroundImages && backgroundImages.length > 0) || contentBackdropSceneActive"',
+    )
+    expect(appSource).toContain(
+      ':data-content-backdrop="contentBackdropSceneActive ? committedContentBackdropKind : undefined"',
+    )
+  })
+})
+
+describe('背景双槽位的可见性不变量', () => {
+  /** 复刻 crossfadeBackgroundScene 的槽位序列，逐步校验始终存在可见图。 */
+  function runSceneSwap(layers: LoginBackgroundLayer[], nextUrl: string) {
+    const prepared = prepareLoginBackgroundLayer(layers, nextUrl)
+    expect(prepared.some(layer => Boolean(layer.url))).toBe(true)
+
+    const activated = activateLoginBackgroundLayer(prepared)
+    expect(activated.some(layer => Boolean(layer.url))).toBe(true)
+
+    const settled = settleLoginBackgroundLayers(activated)
+    expect(settled.some(layer => Boolean(layer.url))).toBe(true)
+
+    return { activated, prepared, settled }
+  }
+
+  it('壁纸换详情页图时两槽位同时可见，旧壁纸留到 settle 才释放', () => {
+    const { activated, prepared } = runSceneSwap(createLoginBackgroundLayers('wallpaper.jpg'), 'backdrop.jpg')
+
+    // 交换职责前：壁纸仍是 active，新图只在 standby 里待命。
+    expect(prepared.find(layer => layer.role === 'active')?.url).toBe('wallpaper.jpg')
+    expect(prepared.find(layer => layer.role === 'standby')?.url).toBe('backdrop.jpg')
+
+    // 交换后：新图淡入、旧壁纸在 previous 槽位继续可见直到过渡结束。
+    expect(activated.find(layer => layer.role === 'active')?.url).toBe('backdrop.jpg')
+    expect(activated.find(layer => layer.role === 'previous')?.url).toBe('wallpaper.jpg')
+  })
+
+  it('详情页图退回壁纸时同样保留 outgoing 图，settle 后才清空槽位', () => {
+    const onBackdrop = settleLoginBackgroundLayers(
+      activateLoginBackgroundLayer(
+        prepareLoginBackgroundLayer(createLoginBackgroundLayers('wallpaper.jpg'), 'backdrop.jpg'),
+      ),
+    )
+    expect(onBackdrop.find(layer => layer.role === 'active')?.url).toBe('backdrop.jpg')
+    expect(onBackdrop.every(layer => layer.role !== 'previous')).toBe(true)
+
+    const { activated, settled } = runSceneSwap(onBackdrop, 'wallpaper.jpg')
+    expect(activated.find(layer => layer.role === 'active')?.url).toBe('wallpaper.jpg')
+    expect(activated.find(layer => layer.role === 'previous')?.url).toBe('backdrop.jpg')
+
+    // settle 只清空 previous 槽位，可见层始终留着一张图。
+    expect(settled.find(layer => layer.role === 'active')?.url).toBe('wallpaper.jpg')
+    expect(settled.find(layer => layer.role === 'previous')).toBeUndefined()
+    expect(settled.filter(layer => Boolean(layer.url))).toHaveLength(1)
+  })
+})

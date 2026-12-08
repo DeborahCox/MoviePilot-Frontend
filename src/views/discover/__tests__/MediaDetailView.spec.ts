@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { cwd } from 'node:process'
 import type { MediaDataSource, MediaInfo, NotExistMediaInfo, Site, Subscribe, TmdbEpisode } from '@/api/types'
 import vuetify from '@/plugins/vuetify'
 import MediaDetailView from '@/views/discover/MediaDetailView.vue'
@@ -36,6 +39,7 @@ import { apiFailureJson, apiJson } from '@tests/support/msw/response'
 import api from '@/api'
 import { ApiRequestError } from '@/api/client'
 import { useGlobalOfflineStatus } from '@/composables/useOfflineStatus'
+import { clearContentBackdrop, contentBackdropKind, contentBackdropUrl } from '@/composables/useContentBackdrop'
 import { getSharedData, invalidateSharedData } from '@/utils/sharedDataCache'
 import { NativeLayoutAdapter } from '@/native/layout'
 import { defineComponent, h, type PropType } from 'vue'
@@ -43,6 +47,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 beforeEach(() => {
   invalidateSharedData()
+  // 满铺背景是模块级单例：每个用例前清空，避免上一个用例的注册串场。
+  clearContentBackdrop()
   server.use(http.post('http://localhost/api/v1/media/status', () => new HttpResponse(null, { status: 404 })))
   server.use(http.get('http://localhost/api/v1/media/mapping', () => apiJson(null)))
 })
@@ -123,9 +129,10 @@ const VImgStub = defineComponent({
   props: {
     alt: String,
     src: String,
+    position: String,
   },
   setup(props) {
-    return () => h('img', { alt: props.alt || '', src: props.src })
+    return () => h('img', { alt: props.alt || '', src: props.src, 'data-position': props.position })
   },
 })
 
@@ -427,8 +434,8 @@ describe('MediaDetailView detail and actions', () => {
     expect(screen.getByText(/120 分钟/)).toBeInTheDocument()
     expect(screen.getByText('剧情')).toBeInTheDocument()
     expect(screen.getByText('测试制片厂')).toBeInTheDocument()
-    expect(screen.getByText('2026-04-01')).toBeInTheDocument()
-    expect(screen.getByText('2026-05-01')).toBeInTheDocument()
+    expect(screen.getByText('2026年4月1日')).toBeInTheDocument()
+    expect(screen.getByText('2026年5月1日')).toBeInTheDocument()
     expect(screen.getByLabelText('人物入口 tmdb')).toHaveAttribute('data-api-path', 'tmdb/credits/8401/电影')
     expect(screen.getByLabelText('媒体入口 推荐')).toHaveAttribute('data-api-path', 'tmdb/recommend/8401/电影')
     expect(screen.getByLabelText('媒体入口 类似')).toHaveAttribute('data-api-path', 'tmdb/similar/8401/电影')
@@ -711,7 +718,11 @@ describe('MediaDetailView detail and actions', () => {
 
   it('opens site selection and routes with the selected sites', async () => {
     const site = createSubscribeSite({ id: 91, is_active: true, name: '搜索站点' })
-    await renderDetail({ selectedSites: [91], sites: [site] })
+    await renderDetail({
+      permissions: { discovery: true, manage: true, search: true, subscribe: true },
+      selectedSites: [91],
+      sites: [site],
+    })
 
     await fireEvent.click(await screen.findByRole('button', { name: /搜索字幕/ }))
 
@@ -746,7 +757,7 @@ describe('MediaDetailView detail and actions', () => {
 
   it('opens site selection with an empty selection when the setting has no value', async () => {
     const site = createSubscribeSite({ id: 92, is_active: true, name: '空设置站点' })
-    await renderDetail()
+    await renderDetail({ permissions: { discovery: true, manage: true, search: true, subscribe: true } })
     server.use(
       http.get(movieSiteListUrl, () => apiJson([site])),
       http.get(selectedSitesUrl, () => apiJson({})),
@@ -2126,5 +2137,187 @@ describe('按需查找 TMDB 链接', () => {
 
     expect(screen.queryByRole('button', { name: '查找 TMDB' })).not.toBeInTheDocument()
     expect(matchRequest).not.toHaveBeenCalled()
+  })
+})
+
+describe('MediaDetailView backdrop composition', () => {
+  /** 让 useMediaQuery 在渲染时看到指定视口宽度。 */
+  function stubViewportWidth(width: number) {
+    vi.spyOn(window, 'matchMedia').mockImplementation(query => ({
+      addEventListener: vi.fn(),
+      addListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+      matches: query === '(min-width: 1280px)' ? width >= 1280 : query === '(min-width: 768px)' ? width >= 768 : false,
+      media: query,
+      onchange: null,
+      removeEventListener: vi.fn(),
+      removeListener: vi.fn(),
+    }))
+  }
+
+  it('hides both decorative backdrop layers from assistive technology in the glass theme', async () => {
+    const previousTheme = vuetify.theme.global.name.value
+
+    try {
+      vuetify.theme.global.name.value = 'glass'
+      const { container } = await renderDetail()
+
+      expect(await screen.findByRole('heading', { name: /详情测试电影/ })).toBeInTheDocument()
+      expect(container.querySelectorAll('.vue-media-back[aria-hidden="true"]')).toHaveLength(2)
+      expect(container.querySelector('.vue-media-back-image')).toHaveAttribute('aria-hidden', 'true')
+      expect(container.querySelector('.vue-media-back-overlay')).toHaveAttribute('aria-hidden', 'true')
+      expect(container.querySelector('.vue-media-back-image')).toHaveClass('h-64', 'md:h-72', 'xl:h-80')
+      expect(container.querySelector('.vue-media-back-overlay')).toHaveClass('h-64', 'md:h-72', 'xl:h-80')
+      expect(container.querySelector('.vue-media-back-image img')).toHaveClass('h-64', 'md:h-72', 'xl:h-80')
+    } finally {
+      vuetify.theme.global.name.value = previousTheme
+    }
+  })
+
+  it('keeps the current media backdrop as the decorative image source', async () => {
+    const media = createMediaInfo({
+      backdrop_path: '/images/current-backdrop.jpg',
+      poster_path: '/images/current-poster.jpg',
+      title: '当前背景电影',
+    })
+    const { container } = await renderDetail({ media })
+
+    expect(await screen.findByRole('heading', { name: /当前背景电影/ })).toBeInTheDocument()
+    expect(container.querySelector('.vue-media-back-image img')).toHaveAttribute('src', '/images/current-backdrop.jpg')
+  })
+
+  it('falls back to the current poster when the media has no backdrop', async () => {
+    const media = createMediaInfo({
+      backdrop_path: undefined,
+      poster_path: '/images/fallback-poster.jpg',
+      title: '回退海报电影',
+    })
+    const { container } = await renderDetail({ media })
+
+    expect(await screen.findByRole('heading', { name: /回退海报电影/ })).toBeInTheDocument()
+    expect(container.querySelector('.vue-media-back-image img')).toHaveAttribute('src', '/images/fallback-poster.jpg')
+  })
+
+  it.each([
+    [1440, 'center 28%'],
+    [900, 'center 26%'],
+    [480, 'center 24%'],
+  ])('frames the backdrop at %s px with %s', async (width, expected) => {
+    stubViewportWidth(width as number)
+    const { container } = await renderDetail()
+
+    expect(await screen.findByRole('heading', { name: /详情测试电影/ })).toBeInTheDocument()
+    expect(container.querySelector('.vue-media-back-image img')).toHaveAttribute('data-position', expected)
+  })
+
+  it('registers the current backdrop so the app shell can fill the page with it', async () => {
+    const media = createMediaInfo({
+      backdrop_path: '/images/full-bleed-backdrop.jpg',
+      poster_path: '/images/full-bleed-poster.jpg',
+      title: '满铺剧照电影',
+    })
+    const { unmount } = await renderDetail({ media })
+
+    expect(await screen.findByRole('heading', { name: /满铺剧照电影/ })).toBeInTheDocument()
+    await waitFor(() => expect(contentBackdropKind.value).toBe('backdrop'))
+    expect(contentBackdropUrl.value).toBe('/images/full-bleed-backdrop.jpg')
+
+    unmount()
+    expect(contentBackdropUrl.value).toBe('')
+  })
+
+  it('registers the poster as poster kind when the media has no backdrop', async () => {
+    const media = createMediaInfo({
+      backdrop_path: undefined,
+      poster_path: '/images/poster-only.jpg',
+      title: '只有海报电影',
+    })
+    const { unmount } = await renderDetail({ media })
+
+    expect(await screen.findByRole('heading', { name: /只有海报电影/ })).toBeInTheDocument()
+    await waitFor(() => expect(contentBackdropKind.value).toBe('poster'))
+    expect(contentBackdropUrl.value).toBe('/images/poster-only.jpg')
+
+    unmount()
+    expect(contentBackdropUrl.value).toBe('')
+  })
+
+  it('drops the top backdrop band in dark glass so the full-bleed layer does not double up', async () => {
+    const previousTheme = vuetify.theme.global.name.value
+    const glassTheme = vuetify.theme.themes.value.glass
+    const previousDark = glassTheme.dark
+
+    try {
+      vuetify.theme.global.name.value = 'glass'
+      glassTheme.dark = true
+      const { container } = await renderDetail()
+
+      expect(await screen.findByRole('heading', { name: /详情测试电影/ })).toBeInTheDocument()
+      expect(container.querySelector('.vue-media-back')).toBeNull()
+      expect(container.querySelector('.vue-media-back-image')).toBeNull()
+    } finally {
+      glassTheme.dark = previousDark
+      vuetify.theme.global.name.value = previousTheme
+    }
+  })
+
+  it('hands the full-bleed backdrop to the app shell and keeps the plain-theme band intact', () => {
+    // 统一换行符，避免工作副本的 CRLF 让下面的源码断言失效。
+    const source = readFileSync(resolve(cwd(), 'src/views/discover/MediaDetailView.vue'), 'utf8').replace(
+      /\r\n/gu,
+      '\n',
+    )
+
+    function ruleFrom(selector: string, startAt = 0) {
+      const start = source.indexOf(`${selector} {`, startAt)
+      expect(start, `missing rule ${selector}`).toBeGreaterThanOrEqual(0)
+      const end = source.indexOf('\n}', start)
+      expect(end).toBeGreaterThan(start)
+      return { body: source.slice(start, end), next: end }
+    }
+
+    const normalBack = ruleFrom('.vue-media-back')
+    const glassPoster = ruleFrom('.media-detail-glass .media-poster')
+    const glassTitle = ruleFrom('.media-detail-glass .media-title')
+
+    // 深色玻璃下由 App 外壳的满铺大海报接管：背景带整体不渲染，旧的 glass 遮罩/蒙版规则必须删净。
+    expect(source).toContain(
+      'const usesFullBleedBackdrop = computed(() => isGlassTheme.value && theme.current.value.dark)',
+    )
+    expect(source).toContain('<template v-if="(getBackdropUrl || getPosterUrl) && !usesFullBleedBackdrop">')
+    expect(source).not.toContain('.media-detail-glass .vue-media-back-overlay')
+    expect(source).not.toContain('.media-detail-glass .vue-media-back-image')
+    expect(source).not.toContain('mask-composite: intersect')
+
+    // 满铺图源由详情页注册：有剧照用剧照，只有海报时降级为 poster 并交给 App 侧加模糊。
+    expect(source).toContain('setContentBackdrop(url, contentBackdropKind.value)')
+    expect(source).toContain("getBackdropUrl.value ? 'backdrop' : 'poster'")
+    expect(source).toContain('onDeactivated(() => clearContentBackdrop(registeredBackdropUrl))')
+    expect(source).toContain('onUnmounted(() => clearContentBackdrop(registeredBackdropUrl))')
+
+    // 普通主题的背景带与渐变原样保留，且不带任何滤镜。
+    expect(normalBack.body).toContain('--media-backdrop-edge-opacity: 0.9')
+    expect(normalBack.body).toContain('rgba(var(--v-theme-background), 0) 32%')
+    expect(normalBack.body).toContain('rgba(var(--v-theme-background), 0) 64%')
+    expect(normalBack.body).not.toContain('filter:')
+    expect(normalBack.body).not.toContain('blur(')
+    expect(normalBack.body).not.toContain('saturate(')
+
+    // 标题不再有任何色块承托：压暗的满铺大海报上，深色底板会变成一块可见的灰黑方形。
+    expect(source).not.toContain('.media-title::before')
+    // 浅色玻璃保留贴合字形的柔光。
+    expect(source).toMatch(/text-shadow:\s*0 1px 8px rgba\(0, 0, 0, 0\.3\),\s*0 0 1px rgba\(255, 255, 255, 0\.4\);/u)
+
+    // 满铺压暗后靠「分离」而不是「加亮」提亮顶部：海报边缘与投影更强，标题补暗色柔影。
+    expect(glassPoster.body).toContain('0 30px 60px -18px rgba(0, 0, 0, 0.72)')
+    expect(glassPoster.body).toContain('border: 1px solid rgba(255, 255, 255, 0.22)')
+    expect(glassTitle.body).toContain('0 1px 2px rgba(0, 0, 0, 0.55)')
+    expect(glassTitle.body).toContain('0 8px 26px rgba(0, 0, 0, 0.42)')
+    // 焦点强化只改阴影与描边，绝不改字号/间距（零 reflow）。
+    expect(glassPoster.body).not.toContain('font-size')
+    expect(glassTitle.body).not.toContain('font-size')
+
+    expect(source).toContain(':position="backdropPosition"')
+    expect(source).not.toContain('position="top"')
   })
 })
