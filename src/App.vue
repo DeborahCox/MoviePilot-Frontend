@@ -23,6 +23,7 @@ import {
   useEffectiveGlassSettings,
 } from '@/composables/useThemeCustomizer'
 import { completeLaunchLoading } from '@/composables/useLaunchLoading'
+import { useImageHostPreconnect } from '@/composables/useImageHostPreconnect'
 import { usePWA } from '@/composables/usePWA'
 import '@/styles/themes/glass.scss'
 import { nativeChromeActive } from '@/native/layout'
@@ -178,6 +179,10 @@ const serverConnectionProbe = useServerConnectionProbe({
 
 // 全局设置store
 const globalSettingsStore = useGlobalSettingsStore()
+
+// 用户可把 TMDB_IMAGE_DOMAIN 改成镜像站，此时 index.html 里的静态预热就失效了，这里按实际域名补一条。
+// 默认值仍是 image.tmdb.org 时，注入会被已有的静态 link 判重吃掉，属于预期。
+useImageHostPreconnect(() => globalSettingsStore.globalSettings?.TMDB_IMAGE_DOMAIN)
 
 // 背景图片
 const backgroundImages = ref<string[]>([])
@@ -598,9 +603,41 @@ function activateBackgroundImage(nextIndex: number, startedAt = performance.now(
 }
 
 let contentBackdropCommitToken = 0
+/** 满铺图是环境底图、3 秒后才淡入；推迟取数把首屏带宽先让给海报。 */
+const CONTENT_BACKDROP_DEFER_MS = 700
+let contentBackdropDeferTimer: number | null = null
+let contentBackdropDeferResolve: ((stillCurrent: boolean) => void) | null = null
+
+/** 立即作废延迟窗口：清定时器并把等待方以「已失效」唤醒，不留下挂起的 Promise。 */
+function cancelContentBackdropDefer() {
+  if (contentBackdropDeferTimer !== null) {
+    window.clearTimeout(contentBackdropDeferTimer)
+    contentBackdropDeferTimer = null
+  }
+
+  const resolvePending = contentBackdropDeferResolve
+  contentBackdropDeferResolve = null
+  resolvePending?.(false)
+}
+
+/** 延迟窗口内若已换片或离开页面，回执立即作废，不再发起预载。 */
+function waitContentBackdropDefer(token: number) {
+  // 同一时刻只允许一个延迟窗口，连续切片不会堆出多个定时器并发预载。
+  cancelContentBackdropDefer()
+
+  return new Promise<boolean>(resolve => {
+    contentBackdropDeferResolve = resolve
+    contentBackdropDeferTimer = window.setTimeout(() => {
+      contentBackdropDeferTimer = null
+      contentBackdropDeferResolve = null
+      resolve(token === contentBackdropCommitToken)
+    }, CONTENT_BACKDROP_DEFER_MS)
+  })
+}
 
 /** 从详情页满铺图退回用户壁纸；没有可用壁纸时保持现状，绝不切到空背景。 */
 function revertContentBackdropScene() {
+  cancelContentBackdropDefer()
   if (!contentBackdropSceneActive.value) return
 
   const wallpaperUrl = backgroundImages.value[activeImageIndex.value] ?? ''
@@ -630,6 +667,10 @@ watch(
     if (url === committedContentBackdrop.value) return
 
     const token = ++contentBackdropCommitToken
+    // 先把首屏带宽让给海报：延迟窗口内换片或离开页面时回执失效，不再发起预载。
+    const stillCurrent = await waitContentBackdropDefer(token)
+    if (!stillCurrent) return
+
     const ready = await preloadImage(url)
     // 期间又换了图或离开了详情页，丢弃这次迟到的结果。
     if (token !== contentBackdropCommitToken) return
@@ -1176,6 +1217,7 @@ onUnmounted(() => {
   window.removeEventListener(BROWSER_PUSH_REVOKE_WARNING_EVENT, showBrowserPushRevocationWarning)
   // 清除背景轮换定时器
   stopBackgroundLoading()
+  cancelContentBackdropDefer()
   clearBackgroundRotationGrace()
   if (authenticatedStateTimer) {
     window.clearTimeout(authenticatedStateTimer)

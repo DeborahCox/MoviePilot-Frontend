@@ -24,7 +24,7 @@ function sliceBetween(startAnchor: string, endAnchor: string) {
 }
 
 const crossfadeSceneSource = sliceBetween('function crossfadeBackgroundScene(', '// 切换期保留上一张背景的渲染状态')
-const commitWatchSource = sliceBetween('function revertContentBackdropScene()', '// 壁纸晚于详情页图就绪时补一次回退')
+const commitWatchSource = sliceBetween('let contentBackdropCommitToken = 0', '// 壁纸晚于详情页图就绪时补一次回退')
 const activateBackgroundImageSource = sliceBetween(
   'function activateBackgroundImage(',
   'let contentBackdropCommitToken',
@@ -72,6 +72,44 @@ describe('App 详情页满铺背景的交叉淡化', () => {
     expect(commitWatchSource).toContain('if (!ready) return')
     // 迟到的预载结果要能被新一次切换作废。
     expect(commitWatchSource).toContain('if (token !== contentBackdropCommitToken) return')
+  })
+
+  it('满铺图取数推迟到首屏之后，且仍早于解码与提交', () => {
+    expect(commitWatchSource).toContain('const CONTENT_BACKDROP_DEFER_MS = 700')
+
+    const tokenIndex = commitWatchSource.indexOf('const token = ++contentBackdropCommitToken')
+    const deferIndex = commitWatchSource.indexOf('await waitContentBackdropDefer(token)')
+    const guardIndex = commitWatchSource.indexOf('if (!stillCurrent) return')
+    const readyIndex = commitWatchSource.indexOf('const ready = await preloadImage(url)')
+
+    expect(tokenIndex).toBeGreaterThanOrEqual(0)
+    // 延迟拿到的是同一套 commit token，不另开一套编号。
+    expect(deferIndex).toBeGreaterThan(tokenIndex)
+    // 回执失效必须挡在预载之前，否则等于白推迟；预载仍必须在提交之前。
+    expect(guardIndex).toBeGreaterThan(deferIndex)
+    expect(readyIndex).toBeGreaterThan(guardIndex)
+  })
+
+  it('延迟窗口只留一个定时器，失效或离开详情页时不再预载', () => {
+    const waitSource = sliceBetween('function waitContentBackdropDefer(', 'function revertContentBackdropScene(')
+    const cancelSource = sliceBetween('function cancelContentBackdropDefer(', 'function waitContentBackdropDefer(')
+    const revertSource = sliceBetween('function revertContentBackdropScene()', 'watch(')
+
+    // 新的等待先作废上一轮，避免连续切片堆出多个定时器同时预载。
+    expect(waitSource.indexOf('cancelContentBackdropDefer()')).toBeGreaterThanOrEqual(0)
+    expect(waitSource.indexOf('cancelContentBackdropDefer()')).toBeLessThan(waitSource.indexOf('return new Promise'))
+    // 触发时先清空自身引用，再按 token 判定回执是否仍然有效。
+    expect(waitSource).toContain('contentBackdropDeferTimer = null')
+    expect(waitSource).toContain('resolve(token === contentBackdropCommitToken)')
+    // 取消时必须把等待方以 false 唤醒，不能留下永远挂起的 Promise。
+    expect(cancelSource).toContain('resolvePending?.(false)')
+    // 离开详情页（回退分支）也要清掉未触发的延迟。
+    expect(revertSource).toContain('cancelContentBackdropDefer()')
+    expect(revertSource.indexOf('cancelContentBackdropDefer()')).toBeLessThan(
+      revertSource.indexOf('if (!contentBackdropSceneActive.value) return'),
+    )
+    // 卸载时同样要清，避免 App 退出后定时器还去拉图。
+    expect(appSource).toContain('  stopBackgroundLoading()\n  cancelContentBackdropDefer()')
   })
 
   it('详情页之间跳转的注册空窗期不退回壁纸', () => {
