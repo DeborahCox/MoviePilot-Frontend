@@ -4661,7 +4661,7 @@ export default {
           dashboardRuntime: '存储、下载速度、CPU、内存和网络等聚合资源卡片',
           dashboardScheduler: '后台服务状态与执行进度卡片',
           dashboardRecentImports: '最近整理入库的脱敏媒体卡片',
-          dashboardSystem: '系统摘要与快捷操作卡片，默认仅管理员可用',
+          dashboardSystem: '系统摘要卡片；快捷操作仅超级管理员可用，不受本权限控制',
           dashboardCustomize: '仪表盘布局编辑、显示项设置与恢复默认布局',
         },
       },

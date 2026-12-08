@@ -4663,7 +4663,7 @@ export default {
           dashboardRuntime: '儲存、下載速度、CPU、記憶體和網路等資源卡片',
           dashboardScheduler: '背景服務狀態與執行進度卡片',
           dashboardRecentImports: '已脫敏的最近整理入庫卡片',
-          dashboardSystem: '系統摘要與快捷操作卡片，預設僅管理員可用',
+          dashboardSystem: '系統摘要卡片；快捷操作僅超級管理員可用，不受本權限控制',
           dashboardCustomize: '儀表盤版面編輯、顯示項設定與還原預設',
         },
       },

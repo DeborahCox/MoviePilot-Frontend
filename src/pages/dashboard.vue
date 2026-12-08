@@ -362,21 +362,24 @@ const pluginDashboardRefreshStatus = ref<{ [key: string]: boolean }>({})
 let latestPluginDashboardMetaRequestId = 0
 let acceptedPluginDashboardMetaGeneration = 0
 
+/** 判断当前用户是否有权使用某张仪表盘卡片；网格渲染与设置弹窗共用同一口径，避免只改一处造成漂移。 */
+function canUseDashboardItem(item: DashboardItem): boolean {
+  const requiredFeature = DASHBOARD_CARD_FEATURES[item.id]
+  const hasCardFeature =
+    !requiredFeature || hasFeaturePermission(userPermissionContext.value, requiredFeature, 'dashboard')
+  return (
+    (item.id !== 'mediaRecommend' || canDiscovery.value) &&
+    (item.id !== 'quickActions' || canUseQuickActions.value) &&
+    hasCardFeature
+  )
+}
+
 // 当前启用且可渲染的仪表板 Grid 项。
 const dashboardGridItems = computed<DashboardGridItem[]>(() =>
   dashboardConfigs.value
-    .filter(item => {
-      const requiredFeature = DASHBOARD_CARD_FEATURES[item.id]
-      const hasCardFeature =
-        !requiredFeature || hasFeaturePermission(userPermissionContext.value, requiredFeature, 'dashboard')
-      return (
-        enableConfig.value[buildPluginDashboardId(item.id, item.key)] &&
-        item.cols &&
-        (item.id !== 'mediaRecommend' || canDiscovery.value) &&
-        (item.id !== 'quickActions' || canUseQuickActions.value) &&
-        hasCardFeature
-      )
-    })
+    .filter(
+      item => enableConfig.value[buildPluginDashboardId(item.id, item.key)] && item.cols && canUseDashboardItem(item),
+    )
     .map(item => {
       const id = buildPluginDashboardId(item.id, item.key)
 
@@ -389,9 +392,7 @@ const dashboardGridItems = computed<DashboardGridItem[]>(() =>
 )
 
 // 设置弹窗只展示当前用户实际可用的仪表盘组件。
-const dashboardSettingsItems = computed(() =>
-  dashboardConfigs.value.filter(item => item.id !== 'quickActions' || canUseQuickActions.value),
-)
+const dashboardSettingsItems = computed(() => dashboardConfigs.value.filter(item => canUseDashboardItem(item)))
 
 // 标记仪表板首屏仍在准备中，让 App 在页面实际可见前继续保留启动层。
 function beginDashboardLaunchGate() {

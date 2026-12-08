@@ -710,6 +710,52 @@ describe('dashboard page initial layout', () => {
     expect(settingsProps.items.some(item => item.id === 'systemInfo')).toBe(true)
   })
 
+  it('hides feature-denied cards from the settings dialog for scoped dashboard users', async () => {
+    mocks.apiGet.mockImplementation((url: string) => {
+      if (
+        url === '/user/config/DashboardOrder' ||
+        url === '/user/config/DashboardGridLayout' ||
+        url === '/user/config/Dashboard'
+      ) {
+        return { data: {} }
+      }
+      if (url === '/plugin/dashboard/meta') return []
+      throw new Error('Unexpected GET ' + url)
+    })
+
+    await renderDashboard({
+      permissions: {
+        dashboard: true,
+        features: {
+          'dashboard.media': true,
+          'dashboard.runtime': true,
+          'dashboard.customize': true,
+        },
+      },
+      superUser: false,
+    })
+
+    const settingsButton = await waitFor(() => {
+      const button = document.querySelector<HTMLElement>('.compact-fab-stack .compact-fab--secondary')
+      expect(button).toBeInTheDocument()
+      return button!
+    })
+    mocks.openSharedDialog.mockClear()
+    await fireEvent.click(settingsButton)
+
+    expect(mocks.openSharedDialog).toHaveBeenCalledOnce()
+    const settingsProps = mocks.openSharedDialog.mock.calls[0]?.[1] as {
+      items: Array<{ id: string }>
+    }
+    const visibleIds = settingsProps.items.map(item => item.id)
+    expect(visibleIds).toContain('mediaStatistic')
+    expect(visibleIds).toContain('storage')
+    expect(visibleIds).not.toContain('scheduler')
+    expect(visibleIds).not.toContain('recentImports')
+    expect(visibleIds).not.toContain('systemInfo')
+    expect(visibleIds).not.toContain('quickActions')
+  })
+
   it('disables automatic grid transitions only while browsing with the glass theme', async () => {
     mocks.themeName.value = 'glass'
     mocks.apiGet.mockImplementation((url: string) => {

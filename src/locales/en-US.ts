@@ -4797,7 +4797,7 @@ export default {
           dashboardRuntime: 'Aggregated storage, download speed, CPU, memory, and network cards',
           dashboardScheduler: 'Background service status and progress card',
           dashboardRecentImports: 'Privacy-safe recent import cards',
-          dashboardSystem: 'System summary and quick action cards, administrators by default',
+          dashboardSystem: 'System summary card; quick actions require super administrator and ignore this permission',
           dashboardCustomize: 'Dashboard layout editing, content settings, and reset',
         },
       },
