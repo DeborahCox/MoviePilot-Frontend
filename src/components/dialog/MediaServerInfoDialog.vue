@@ -40,7 +40,11 @@ const emit = defineEmits(['update:modelValue', 'close', 'done', 'change'])
 // 提示框
 const $toast = useToast()
 
-const { state: connectionState, run: runConnectionTest, reset: resetConnectionTest } = useConnectionTest({
+const {
+  state: connectionState,
+  run: runConnectionTest,
+  reset: resetConnectionTest,
+} = useConnectionTest({
   category: 'mediaserver',
   snapshotOf: () => ({
     type: mediaServerInfo.value.type,
@@ -74,17 +78,13 @@ const mediaServerInfo = ref<MediaServerConf>({
 // 允许的用户选项，item-title 显示昵称或用户名，item-value 使用用户名
 const userOptions = ref<{ title: string; value: string }[]>([])
 
-/** 加载用户列表，供“允许的用户”多选使用；无权限时静默失败。 */
+/** 加载用户列表，供“允许的用户”多选使用；无权限时静默降级为空列表。 */
 async function loadUserOptions() {
-  try {
-    const users = await api.get<User[]>('user/', { feedback: 'silent' })
-    userOptions.value = (users || []).map(user => ({
-      title: user.nickname || user.name,
-      value: user.name,
-    }))
-  } catch (error) {
-    userOptions.value = []
-  }
+  const users = await api.get<User[]>('user/', { feedback: 'silent' }).catch(() => null)
+  userOptions.value = (users || []).map(user => ({
+    title: user.nickname || user.name,
+    value: user.name,
+  }))
 }
 
 // 同步媒体库选项

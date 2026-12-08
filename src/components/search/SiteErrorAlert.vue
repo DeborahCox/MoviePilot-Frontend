@@ -9,7 +9,7 @@
  * 安全：错误文本全链路纯文本插值，禁止 v-html / innerHTML；复制取纯文本；
  * 新窗口用 Blob + noopener,noreferrer（原始响应可能含 HTML/JS 垃圾）。
  */
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { SearchFailureRow } from '@/composables/useSearchPagination'
 import {
@@ -60,8 +60,8 @@ const { t } = useI18n()
 /** N ≤ 2 用单行紧凑形态，不打断结果流。 */
 const COMPACT_THRESHOLD = 2
 
-let uid = 0
-const listId = `site-error-alert-list-${++uid}`
+/** 每个组件实例独立的列表 id，供 aria-controls / id 关联；useId 避免多实例重复。 */
+const listId = `site-error-alert-list-${useId()}`
 
 /**
  * 会话级记忆：手动展开后绝不自动收起。
