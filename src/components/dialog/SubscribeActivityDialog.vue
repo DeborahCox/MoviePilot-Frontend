@@ -59,6 +59,8 @@ interface ActivityDayState {
   queriedAt: string | null
   loading: boolean
   failed: boolean
+  /** 失败来自整窗扫描时，重试按钮必须重跑窗口而不是只查一天。 */
+  failedSweep: boolean
   queued: boolean
   requestVersion: number
 }
@@ -132,8 +134,9 @@ let dateExpansionMode: 'default' | 'all' | 'none' = 'default'
 const knownDateKeys = new Set<string>()
 /** 首次成功获得非空活动才初始化默认展开，空结果和失败后的轮询也遵循此规则。 */
 let initializedEvents = false
-/** 首屏按时间倒序探查到最近一个有活动的日期；全部核查完仍为空时结束而不扩窗口。 */
-const bootstrapActive = ref(false)
+/** 整窗扫描独立于按日队列，仅用于全局忙碌态；结果仍写回每日缓存。 */
+const sweepActive = ref(false)
+let sweepGeneration = 0
 let initialTargetScrolled = false
 let defaultExpandedDate: string | null = null
 const siteDetails = ref(new Set<string>())
@@ -219,6 +222,7 @@ function getDayState(date: string): ActivityDayState {
       queriedAt: null,
       loading: false,
       failed: false,
+      failedSweep: false,
       queued: false,
       requestVersion: 0,
     })
@@ -438,7 +442,7 @@ const allVerifiedEmpty = computed(
 )
 const activityLoading = computed(() =>
   dailyMode.value
-    ? bootstrapActive.value || [...dayStates.value.values()].some(state => state.loading || state.queued)
+    ? sweepActive.value || [...dayStates.value.values()].some(state => state.loading || state.queued)
     : legacyLoading.value,
 )
 const collapsibleDates = computed(() => timeFilter.value.mode === 'range')
@@ -547,36 +551,105 @@ function useNearestActiveDate(date: string) {
   void revealInitialTarget(date)
 }
 
-/** 倒序逐日探查；命中首个有活动日期即停止，其余日期保持未核查状态。 */
-let bootstrapIndex = 0
-function bootstrapNextDate() {
-  if (!bootstrapActive.value) return
+/**
+ * 一次窗口范围查询覆盖所有日历日期：since 取窗口最旧本地零点，until 取明天本地零点。
+ * 逐页 before 翻到游标为空；最多 10 页，触顶时只确认已覆盖日期，绝不把未覆盖日期谎报为空。
+ */
+async function sweepWindow() {
+  if (disposed || dateFilterUnavailable.value || timeFilter.value.mode !== 'range') return
+  const generation = ++sweepGeneration
   const dates = calendarDateKeys.value
-  while (bootstrapIndex < dates.length) {
-    const date = dates[bootstrapIndex++]
-    const state = getDayState(date)
-    if (state.initialized || state.failed) continue
-    void loadDay(date).then(() => {
-      if (!bootstrapActive.value || disposed) return
-      if (getDayState(date).items.length > 0) {
-        bootstrapActive.value = false
-        useNearestActiveDate(date)
+  if (!dates.length) return
+  invalidateDailyRequests()
+  sweepActive.value = true
+  initialTargetScrolled = false
+
+  const today = parseDate(calendarToday.value)!
+  const tomorrow = localDateKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1))
+  const since = dayBounds(dates[dates.length - 1]).since
+  const until = dayBounds(tomorrow).since
+  const queriedAt = new Date().toISOString()
+  const buckets = new Map<string, SubscriptionActivityEvent[]>()
+  let coveredIndex = -1
+  let exhausted = false
+  let before: string | null = null
+
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const result: SubscriptionActivityPage = await api.get(`subscribe/${props.subscription.id}/activity`, {
+        params: {
+          history: props.history,
+          kind: kind.value || undefined,
+          since,
+          until,
+          limit: 100,
+          before: before ?? undefined,
+        },
+        feedback: 'silent',
+      })
+      if (generation !== sweepGeneration || disposed || dateFilterUnavailable.value) return
+      supportsDateFilter.value = result.supports_date_filter === true
+      if (!supportsDateFilter.value) {
+        // 旧后端不验证边界语义，交给既有降级提示与原分页入口。
+        disableDailyDateFiltering(getDayState(dates[0]))
         return
       }
-      bootstrapNextDate()
-    })
-    return
+      for (const item of result.items) {
+        const date = localDateKey(new Date(item.started_at))
+        const index = dates.indexOf(date)
+        if (index === -1) continue
+        const bucket = buckets.get(date) ?? []
+        if (!bucket.some(existing => existing.event_id === item.event_id)) bucket.push(item)
+        buckets.set(date, bucket)
+        coveredIndex = Math.max(coveredIndex, index)
+      }
+      before = result.next_cursor
+      if (!before) {
+        exhausted = true
+        break
+      }
+    }
+    // 游标正常结束才算整窗核查完毕；触顶只确认从最新日期到最旧命中日期的连续区间。
+    if (exhausted) coveredIndex = dates.length - 1
+    for (let index = 0; index <= coveredIndex; index++) {
+      const date = dates[index]
+      const state = getDayState(date)
+      state.items = buckets.get(date) ?? []
+      state.nextCursor = null
+      state.refreshContinuation = null
+      state.failedRequest = null
+      state.failedSweep = false
+      state.initialized = true
+      state.queriedAt = queriedAt
+      state.loading = false
+      state.queued = false
+      state.failed = false
+    }
+    const activeDate = dates.slice(0, coveredIndex + 1).find(date => (buckets.get(date)?.length ?? 0) > 0)
+    if (activeDate) useNearestActiveDate(activeDate)
+    else initializedEvents = false
+  } catch {
+    if (generation !== sweepGeneration || disposed) return
+    // 失败整窗保持未核查，所有日期共享重试入口；不得留下“已核查为空”的假象。
+    for (const date of dates) {
+      const state = getDayState(date)
+      state.initialized = false
+      state.queriedAt = null
+      state.loading = false
+      state.queued = false
+      state.failed = true
+      state.failedSweep = true
+      state.failedRequest = { more: false, quiet: false, before: null, continuation: null }
+    }
+  } finally {
+    if (generation === sweepGeneration && !disposed) sweepActive.value = false
   }
-  bootstrapActive.value = false
-  // 全空时保持未初始化，后续轮询一旦出现活动仍可成为默认展开目标。
-  initializedEvents = false
 }
 
-function bootstrapDayWindow() {
-  bootstrapActive.value = true
-  bootstrapIndex = 0
-  initialTargetScrolled = false
-  bootstrapNextDate()
+/** 作废在途整窗扫描：必须先清忙碌态，再由调用方决定是否启动新 sweep。 */
+function cancelSweep() {
+  ++sweepGeneration
+  sweepActive.value = false
 }
 
 /** 仅为首次出现的日期决定初始状态，不能覆盖已知日期的手动开关。 */
@@ -746,6 +819,7 @@ async function runDayJob(job: DayLoadJob) {
     // 查询完成时刻与事件发生时刻分开记录，摘要条只读取此字段。
     job.state.queriedAt = new Date().toISOString()
     job.state.failed = false
+    job.state.failedSweep = false
     job.state.failedRequest = null
     if (job.state.items.length && !initializedEvents) useNearestActiveDate(job.date)
     if (job.quiet && visibleExpandedEventId.value) void loadDetails(visibleExpandedEventId.value)
@@ -781,7 +855,12 @@ function loadDay(date: string, more = false, quiet = false, source: DayLoadJob['
 
 function retryDay(date: string) {
   const state = getDayState(date)
-  if (disposed || dateFilterUnavailable.value || !state.failedRequest) return
+  if (disposed || dateFilterUnavailable.value) return
+  if (state.failedSweep) {
+    void sweepWindow()
+    return
+  }
+  if (!state.failedRequest) return
   const existing = dayLoadJobs.get(date)
   if (existing) return existing.promise
   return enqueueDayLoad(state, state.failedRequest, 'direct')
@@ -794,6 +873,8 @@ function enqueueDayLoad(state: ActivityDayState, request: DayLoadRequest, source
     resolve = done
   })
   const requestVersion = ++state.requestVersion
+  // 一旦进入按日请求，后续重试必须沿用该日游标而不是重新扫描整窗。
+  state.failedSweep = false
   const job: DayLoadJob = {
     date,
     state,
@@ -868,6 +949,8 @@ async function loadLegacyEvents(more = false, quiet = false) {
 
 /** 筛选变化开启新的每日世代；分页与轮询只触及相应日期状态。 */
 function loadEvents(more = false, quiet = false) {
+  // 切筛选/刷新窗口都淘汰在途整窗扫描，旧响应无权写入新世代。
+  cancelSweep()
   rotateCalendarWindow(false)
   if (dailyMode.value) {
     if (!more && !quiet) {
@@ -888,7 +971,7 @@ function loadEvents(more = false, quiet = false) {
       initializedEvents = false
       dateFilterUnavailable.value = false
       if (timeFilter.value.mode === 'range') {
-        bootstrapDayWindow()
+        void sweepWindow()
         return Promise.resolve()
       }
     }
@@ -1190,7 +1273,7 @@ function rotateCalendarWindow(loadExpandedDates = true) {
     if (defaultExpandedDate && !nextDateSet.has(defaultExpandedDate)) {
       defaultExpandedDate = null
       initializedEvents = false
-      bootstrapDayWindow()
+      void sweepWindow()
     } else {
       const addedDates = nextDates.filter(date => !previousDates.includes(date))
       if (addedDates.length) {
@@ -1260,6 +1343,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   ++requestVersion
+  cancelSweep()
   invalidateDailyRequests()
   invalidateDetails()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
