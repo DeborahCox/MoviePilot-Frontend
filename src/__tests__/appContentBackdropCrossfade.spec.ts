@@ -29,6 +29,15 @@ const activateBackgroundImageSource = sliceBetween(
   'function activateBackgroundImage(',
   'let contentBackdropCommitToken',
 )
+const backgroundImageStyleSource = sliceBetween('.background-image {', '.background-image__source {')
+const contentFocusStyleSource = sliceBetween(
+  '详情页满铺大海报（仅 /media 与 /music/*）',
+  '.app-wrapper--decorative-motion-paused {',
+)
+const reducedTransparencySource = sliceBetween(
+  '@media (prefers-reduced-transparency: reduce) {',
+  '.app-wrapper--decorative-motion-paused {',
+)
 
 describe('App 详情页满铺背景的交叉淡化', () => {
   it('不再用详情页图重建整个背景层，改为复用既有双槽位', () => {
@@ -127,7 +136,10 @@ describe('App 详情页满铺背景的交叉淡化', () => {
     expect(appSource).toContain('crossfadeBackgroundScene(wallpaperUrl, CONTENT_BACKDROP_CROSSFADE_DURATION_MS)')
     // 过渡时长靠自定义属性下发，不能把全局 1.5s 写死。
     expect(appSource).toContain(':style="{ \'--background-crossfade-duration\': contentCrossfadeDuration }"')
-    expect(appSource).toContain('transition: opacity var(--background-crossfade-duration, 1.5s) ease;')
+    // 压暗与构图跳变必须和淡入淡出共用同一条过渡，否则旧壁纸会在首帧被瞬间改写。
+    expect(backgroundImageStyleSource).toContain('opacity var(--background-crossfade-duration, 1.5s) ease')
+    expect(backgroundImageStyleSource).toContain('filter var(--background-crossfade-duration, 1.5s) ease')
+    expect(backgroundImageStyleSource).toContain('background-position var(--background-crossfade-duration, 1.5s) ease')
     expect(appSource).not.toContain('transition: opacity 1.5s ease;')
   })
 
@@ -151,6 +163,82 @@ describe('App 详情页满铺背景的交叉淡化', () => {
     expect(appSource).toContain(
       ':data-content-backdrop="contentBackdropSceneActive ? committedContentBackdropKind : undefined"',
     )
+  })
+})
+
+describe('详情页压暗层的渐变进入', () => {
+  it('压暗渐变常驻 ::before，基础态透明且带 opacity 过渡', () => {
+    const beforeStart = backgroundImageStyleSource.indexOf('&::before {')
+    const afterStart = backgroundImageStyleSource.indexOf('&::after {', beforeStart)
+    expect(beforeStart).toBeGreaterThanOrEqual(0)
+    expect(afterStart).toBeGreaterThan(beforeStart)
+    const beforeBaseSource = backgroundImageStyleSource.slice(beforeStart, afterStart)
+
+    expect(beforeBaseSource).toContain('position: absolute;')
+    // ::before 在 img 之前参与绘制，必须提层才能盖住背景图。
+    expect(beforeBaseSource).toContain('z-index: 1;')
+    expect(beforeBaseSource).toContain('inset: 0;')
+    expect(beforeBaseSource).toContain("content: '';")
+    expect(beforeBaseSource).toContain('pointer-events: none;')
+    expect(beforeBaseSource).toContain('opacity: 0;')
+    expect(beforeBaseSource).toContain('transition: opacity var(--background-crossfade-duration, 1.5s) ease;')
+    // ::after 也要能淡出，否则与淡入的压暗层叠加会让最终态比旧实现更暗。
+    expect(backgroundImageStyleSource.slice(afterStart)).toContain(
+      'transition: opacity var(--background-crossfade-duration, 1.5s) ease;',
+    )
+    expect(appSource).toContain('background: linear-gradient(rgba(0, 0, 0, 30%) 0%, rgba(0, 0, 0, 60%) 100%);')
+    expect(appSource).toContain(
+      "html[data-glass-color-scheme='light'] .background-container.is-glass-theme .background-image.active::after,",
+    )
+  })
+
+  it('三档深色渐变与强调色原样落在 ::before，content-focus 只淡入 opacity', () => {
+    const focusBefore =
+      "html:where(:not([data-glass-color-scheme='light']))\n" +
+      '  .app-wrapper--content-focus\n' +
+      '  .background-container.is-glass-theme\n' +
+      '  .background-image:is(.active, .previous)::before {\n' +
+      '  opacity: 1;\n' +
+      '}'
+    const focusAfter = focusBefore.replace('::before {', '::after {').replace('opacity: 1;', 'opacity: 0;')
+
+    expect(contentFocusStyleSource).toContain(focusBefore)
+    expect(contentFocusStyleSource).toContain(focusAfter)
+    // content-focus 段落里不得再直接给 ::after 赋 background。
+    expect(contentFocusStyleSource).not.toMatch(/::after\s*\{[^}]*\bbackground\s*:/gs)
+
+    const appearanceSelectors = [
+      "html:where(:not([data-glass-color-scheme='light']))\n  .background-container.is-glass-theme\n  .background-image:is(.active, .previous)::before {",
+      "html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))\n  .background-container.is-glass-theme\n  .background-image:is(.active, .previous)::before {",
+      "html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))\n  .background-container.is-glass-theme\n  .background-image:is(.active, .previous)::before {",
+    ]
+    for (const selector of appearanceSelectors) {
+      expect(contentFocusStyleSource).toContain(selector)
+    }
+
+    // clear / tinted / frosted 的末档与强调色数值逐一保留。
+    expect(contentFocusStyleSource).toContain('rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 62%) 100%')
+    expect(contentFocusStyleSource).toContain('rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 64%) 100%')
+    expect(contentFocusStyleSource).toContain('rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 14%) 100%')
+    expect(contentFocusStyleSource).toContain('rgba(var(--glass-material-rgb, 13, 14, 17), 8%)')
+  })
+
+  it('poster/square 兜底与 reduced-transparency 的 !important 规则保持不变', () => {
+    expect(contentFocusStyleSource).toContain("[data-content-backdrop='poster']")
+    expect(contentFocusStyleSource).toContain('background-position: center 24%')
+    expect(contentFocusStyleSource).toContain('* 0.5)')
+    expect(contentFocusStyleSource).toContain("[data-content-backdrop='square']")
+    expect(contentFocusStyleSource).toContain('background-position: center 32%')
+    expect(contentFocusStyleSource).toContain('* 0.46)')
+
+    expect(reducedTransparencySource).toContain(
+      "html:not([data-glass-color-scheme='light'])\n    .background-container.is-glass-theme\n    .background-image:is(.active, .previous)::before {",
+    )
+    expect(reducedTransparencySource).toMatch(
+      /background: linear-gradient\([\s\S]*?72%[\s\S]*?80%[\s\S]*?\) !important;/,
+    )
+    expect(reducedTransparencySource).toContain('opacity: 1 !important;')
+    expect(reducedTransparencySource).toContain('* 0.3')
   })
 })
 

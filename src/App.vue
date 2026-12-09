@@ -1355,7 +1355,24 @@ onUnmounted(() => {
   inset-block-start: 0;
   inset-inline-start: 0;
   opacity: 0;
-  transition: opacity var(--background-crossfade-duration, 1.5s) ease;
+  transition:
+    opacity var(--background-crossfade-duration, 1.5s) ease,
+    filter var(--background-crossfade-duration, 1.5s) ease,
+    background-position var(--background-crossfade-duration, 1.5s) ease;
+
+  // 详情页压暗专用层：渐变常驻，场景切换只改 opacity，避免 background 不可过渡造成硬切。
+  &::before {
+    position: absolute;
+    // ::before 在 img 之前参与绘制，必须提层才能盖住 background-image__source。
+    z-index: 1;
+    block-size: 100%;
+    inline-size: 100%;
+    inset: 0;
+    content: '';
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--background-crossfade-duration, 1.5s) ease;
+  }
 
   &::after {
     position: absolute;
@@ -1365,6 +1382,7 @@ onUnmounted(() => {
     inline-size: 100%;
     inset-block-start: 0;
     inset-inline-start: 0;
+    transition: opacity var(--background-crossfade-duration, 1.5s) ease;
   }
 
   &.active {
@@ -1481,19 +1499,12 @@ html[data-glass-color-scheme='light'] .background-container.is-glass-theme .back
    必须写在同一元素上，否则 var() 会按 fallback 解析导致系数失效。
    ───────────────────────────────────────────────────────────────────────── */
 
+// 三档深色渐变的数值原样保留，但只按外观挂在 ::before 上：background 本身不可过渡，
+// 让渐变常驻、场景切换仅淡入 opacity，进退详情页才都是渐变而不是首帧硬切。
 // 深色 clear（默认）：0.86 × 0.62 ≈ 0.53
 html:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper--content-focus
   .background-container.is-glass-theme
-  .background-image:is(.active, .previous) {
-  background-position: center 28%;
-  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.62)) saturate(0.8) contrast(0.98);
-}
-
-html:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper--content-focus
-  .background-container.is-glass-theme
-  .background-image:is(.active, .previous)::after {
+  .background-image:is(.active, .previous)::before {
   background:
     linear-gradient(
       180deg,
@@ -1512,17 +1523,8 @@ html:where(:not([data-glass-color-scheme='light']))
 
 // 深色 tinted：0.85 × 0.63 ≈ 0.54
 html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper.app-wrapper--content-focus
   .background-container.is-glass-theme
-  .background-image:is(.active, .previous) {
-  background-position: center 28%;
-  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.85) * 0.63)) saturate(0.82) contrast(0.98);
-}
-
-html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper.app-wrapper--content-focus
-  .background-container.is-glass-theme
-  .background-image:is(.active, .previous)::after {
+  .background-image:is(.active, .previous)::before {
   background:
     linear-gradient(
       180deg,
@@ -1541,23 +1543,56 @@ html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light'
 
 // 深色 frosted：0.82 × 0.65 ≈ 0.53
 html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper.app-wrapper--content-focus
   .background-container.is-glass-theme
-  .background-image:is(.active, .previous) {
-  background-position: center 28%;
-  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.82) * 0.65)) saturate(0.84);
-}
-
-html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))
-  .app-wrapper.app-wrapper--content-focus
-  .background-container.is-glass-theme
-  .background-image:is(.active, .previous)::after {
+  .background-image:is(.active, .previous)::before {
   background:
     linear-gradient(
       rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 40%) 0%,
       rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 62%) 100%
     ),
     rgba(var(--glass-material-rgb, 13, 14, 17), 8%);
+}
+
+// 进入详情场景：压暗层淡入，原有浅遮罩同步淡出，最终仍是单层遮罩（数值与旧实现一致）。
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::before {
+  opacity: 1;
+}
+
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::after {
+  opacity: 0;
+}
+
+// 深色 clear（默认）：0.86 × 0.62 ≈ 0.53
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.62)) saturate(0.8) contrast(0.98);
+}
+
+// 深色 tinted：0.85 × 0.63 ≈ 0.54
+html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper.app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.85) * 0.63)) saturate(0.82) contrast(0.98);
+}
+
+// 深色 frosted：0.82 × 0.65 ≈ 0.53
+html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper.app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.82) * 0.65)) saturate(0.84);
 }
 
 // 竖版海报兜底：满铺会被 cover 裁得只剩一条，改用大半径模糊当氛围底，形状失真反而不明显。
@@ -1580,6 +1615,16 @@ html:where(:not([data-glass-color-scheme='light']))
 }
 
 @media (prefers-reduced-transparency: reduce) {
+  // 强遮罩同样常驻 ::before，!important 保留原有覆盖强度；只在 content-focus 淡入。
+  html:not([data-glass-color-scheme='light'])
+    .background-container.is-glass-theme
+    .background-image:is(.active, .previous)::before {
+    background: linear-gradient(
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 72%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 80%) 100%
+    ) !important;
+  }
+
   html:not([data-glass-color-scheme='light'])
     .app-wrapper--content-focus
     .background-container.is-glass-theme
@@ -1590,11 +1635,8 @@ html:where(:not([data-glass-color-scheme='light']))
   html:not([data-glass-color-scheme='light'])
     .app-wrapper--content-focus
     .background-container.is-glass-theme
-    .background-image:is(.active, .previous)::after {
-    background: linear-gradient(
-      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 72%) 0%,
-      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 80%) 100%
-    ) !important;
+    .background-image:is(.active, .previous)::before {
+    opacity: 1 !important;
   }
 }
 
