@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { cwd } from 'node:process'
 import { createApp, defineComponent, h, nextTick, reactive, resolveComponent } from 'vue'
-import { mount } from '@vue/test-utils'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { VIcon } from 'vuetify/components'
 import vuetify from '@/plugins/vuetify'
@@ -11,6 +11,17 @@ import PluginShellHost from '../PluginShellHost.vue'
 import { createBridgeScopedApi, normalizeScopedApiPath } from '../scopedApi'
 import { registerPluginShellGlobalComponents } from '../shellComponents'
 import { PLUGIN_HOST_PROTOCOL, PLUGIN_HOST_PROTOCOL_MAJOR, type WebToHostEnvelope } from '../types'
+import type {
+  PluginNativeCapabilitiesSnapshot,
+  PluginNativeFeatureCapability,
+  PluginNativeNotifyResult,
+  PluginNativePickFileOptions,
+  PluginNativePickMediaOptions,
+  PluginNativePickResult,
+  PluginNativeScanCodeOptions,
+  PluginNativeScanCodeResult,
+  PluginNativeShareResult,
+} from '@/sdk/plugin'
 import { cleanOpaquePluginRoots, getDefaultVisualTokens } from '../visualTheme'
 
 const remoteMocks = vi.hoisted(() => ({
@@ -27,6 +38,9 @@ vi.mock('@/utils/federationRuntime', () => ({
 
 describe('plugin-shell local runtime', () => {
   const sentMessages: WebToHostEnvelope[] = []
+
+  // 断言提前失败也必须卸载宿主，避免单例桥接器的监听器污染下一条测试。
+  enableAutoUnmount(afterEach)
 
   beforeEach(() => {
     sentMessages.length = 0
@@ -224,8 +238,6 @@ describe('plugin-shell local runtime', () => {
     expect(
       sentMessages.some(m => m.type === 'plugin.error' && m.payload.mountId === 'm-err' && m.payload.stage === 'load'),
     ).toBe(true)
-
-    wrapper.unmount()
   })
 
   it('serializes reactive payloads as JSON strings for iOS WKScriptMessageHandler', () => {
@@ -253,9 +265,12 @@ describe('plugin-shell local runtime', () => {
 
   it('exposes full native capabilities (audio record/play, media, device) via hostSdk.native and cleans up device events on unmount', async () => {
     const receivedEvents: Array<{ event: string; data: Record<string, unknown> }> = []
+    const receivedNativeEvents: Array<{ event: string; data: Record<string, unknown> }> = []
+    /** 仅声明当前用例使用的原生能力，通用事件与音频事件分别订阅。 */
     type CapturedNativeSdk = {
       supports: (cap: string) => boolean
       native?: {
+        onEvent: (fn: (ev: { event: string; data: Record<string, unknown> }) => void) => () => void
         audio: {
           startRecord: (opts?: Record<string, unknown>) => Promise<{ recordingId: string }>
           stopRecord: () => Promise<{ recordingId: string; base64?: string }>
@@ -276,9 +291,14 @@ describe('plugin-shell local runtime', () => {
           playNative: (opts: Record<string, unknown>) => Promise<{ launched: boolean }>
         }
         device: {
-          getCapabilities: () => Promise<{ platform: string; capabilities: string[] }>
+          getCapabilities: () => Promise<PluginNativeCapabilitiesSnapshot>
           readClipboard: () => Promise<{ text: string }>
           keepAwake: (enabled: boolean) => Promise<{ enabled: boolean }>
+          share: (options: { text: string }) => Promise<PluginNativeShareResult>
+          notify: (options: { title: string; delaySec?: number }) => Promise<PluginNativeNotifyResult>
+          pickMedia: (options?: PluginNativePickMediaOptions) => Promise<PluginNativePickResult>
+          pickFile: (options?: PluginNativePickFileOptions) => Promise<PluginNativePickResult>
+          scanCode: (options?: PluginNativeScanCodeOptions) => Promise<PluginNativeScanCodeResult>
         }
         widget?: {
           update: (opts: Record<string, unknown>) => Promise<{ updated: boolean; widgetKey: string }>
@@ -289,6 +309,48 @@ describe('plugin-shell local runtime', () => {
       }
     }
     const sdkHolder: { current: CapturedNativeSdk | null } = { current: null }
+    const legacyCapabilities: PluginNativeCapabilitiesSnapshot = {
+      platform: 'ios',
+      osVersion: '18.0',
+      appVersion: '2.0.3',
+      deviceModel: 'iPhone',
+      networkType: 'wifi',
+      isDark: true,
+      capabilities: ['audio.record', 'audio.play', 'media.playNative', 'device.share'],
+    }
+    const notificationFeature: PluginNativeFeatureCapability = {
+      support: 'partial',
+      parameters: { title: 'supported', body: 'supported', id: 'supported', delaySec: 'supported' },
+      permission: 'granted',
+      resultObservation: 'scheduled',
+      limitations: ['POSITIVE_DELAY_REQUIRES_SAFE_INTEGER_SECONDS', 'SYSTEM_REMINDER_QUOTA'],
+    }
+    let includeFeatureReport = false
+    let pickerOutcome: 'selected' | 'cancelled' | 'failed' = 'selected'
+    let scanOutcome: 'decoded' | 'cancelled' | 'failed' = 'decoded'
+    const scannerFeature: PluginNativeFeatureCapability = {
+      support: 'partial',
+      parameters: { prompt: 'supported' },
+      permission: 'undetermined',
+      formats: {
+        QR_CODE: 'conditional',
+        EAN_8: 'conditional',
+        EAN_13: 'conditional',
+        CODE_128: 'conditional',
+        CODE_39: 'conditional',
+        PDF_417: 'conditional',
+        AZTEC: 'conditional',
+        DATA_MATRIX: 'conditional',
+      },
+      resultObservation: 'direct',
+      limitations: ['FORMATS_NOT_PROBED'],
+    }
+    const pickerFeature: PluginNativeFeatureCapability = {
+      support: 'partial',
+      parameters: { 'source.camera': 'unavailable', 'source.library': 'supported', maxCount: 'supported' },
+      resultObservation: 'direct',
+      limitations: ['CAMERA_UNAVAILABLE', 'MAX_MEDIA_COUNT_20'],
+    }
 
     window.__mpAndroidPluginHostV2 = {
       postMessage: raw => {
@@ -306,14 +368,51 @@ describe('plugin-shell local runtime', () => {
         }
         if (msg.type === 'device.capabilities') {
           reply({
-            platform: 'ios',
-            osVersion: '18.0',
-            appVersion: '2.0.3',
-            deviceModel: 'iPhone',
-            networkType: 'wifi',
-            isDark: true,
-            capabilities: ['audio.record', 'audio.play', 'media.playNative', 'device.share'],
+            ...legacyCapabilities,
+            ...(includeFeatureReport
+              ? {
+                  features: {
+                    'device.notify': notificationFeature,
+                    'device.pickMedia': pickerFeature,
+                    'device.scanCode': scannerFeature,
+                  },
+                }
+              : {}),
           })
+        } else if (msg.type === 'device.scanCode') {
+          if (scanOutcome === 'failed') {
+            window.__mpPluginHostReceive?.({
+              protocol: PLUGIN_HOST_PROTOCOL,
+              major: PLUGIN_HOST_PROTOCOL_MAJOR,
+              type: 'bridge.response',
+              payload: { requestId, ok: false, error: { code: 'SCAN_FAILED', status: 500, message: '合成相机失败' } },
+            })
+          } else {
+            reply(
+              scanOutcome === 'cancelled'
+                ? { cancelled: true }
+                : { cancelled: false, value: '001234567890', format: 'CODE_128' },
+            )
+          }
+        } else if (msg.type === 'device.pickMedia' || msg.type === 'device.pickFile') {
+          if (pickerOutcome === 'failed') {
+            window.__mpPluginHostReceive?.({
+              protocol: PLUGIN_HOST_PROTOCOL,
+              major: PLUGIN_HOST_PROTOCOL_MAJOR,
+              type: 'bridge.response',
+              payload: { requestId, ok: false, error: { code: 'READ_FAILED', status: 500, message: '合成读取失败' } },
+            })
+          } else if (pickerOutcome === 'cancelled') {
+            reply({ cancelled: true, files: [] })
+          } else {
+            reply({
+              cancelled: false,
+              files:
+                msg.type === 'device.pickMedia'
+                  ? [{ name: 'actual.png', mimeType: 'image/png', sizeBytes: 24, truncated: false }]
+                  : [{ name: 'empty.pdf', mimeType: 'application/pdf', sizeBytes: 0, base64: '', truncated: false }],
+            })
+          }
         } else if (msg.type === 'audio.record.start') {
           reply({ recordingId: 'rec_1', mimeType: 'audio/mp4', format: 'm4a', startedAt: 1000 })
         } else if (msg.type === 'audio.record.stop') {
@@ -352,6 +451,10 @@ describe('plugin-shell local runtime', () => {
           reply({ text: 'hello-native' })
         } else if (msg.type === 'device.keepAwake') {
           reply({ enabled: Boolean(msg.payload.enabled) })
+        } else if (msg.type === 'device.notify') {
+          reply({ scheduled: true, id: 'fixture-notice', mechanism: 'process', persistent: false })
+        } else if (msg.type === 'device.share') {
+          reply({ outcome: 'opened', completed: false, cancelled: false })
         } else if (msg.type === 'widget.update') {
           reply({ updated: true, widgetKey: String(msg.payload.widgetKey ?? 'default') })
         } else if (msg.type === 'widget.remove') {
@@ -367,18 +470,22 @@ describe('plugin-shell local runtime', () => {
     const NativeCapPlugin = defineComponent({
       name: 'NativeCapPlugin',
       props: { hostSdk: Object },
+      /** 同时观察通用与音频事件，校验通知不会进入音频专用订阅。 */
       setup(props) {
         const sdk = props.hostSdk as CapturedNativeSdk | null
         sdkHolder.current = sdk
         sdk?.native?.audio.onEvent(ev => {
           receivedEvents.push(ev)
         })
+        sdk?.native?.onEvent(ev => {
+          receivedNativeEvents.push(ev)
+        })
         return () => h('div', { class: 'native-cap-root' }, 'native-ready')
       },
     })
     remoteMocks.getFederationRemote.mockResolvedValue({ default: NativeCapPlugin })
 
-    const wrapper = mount(PluginShellHost, {
+    mount(PluginShellHost, {
       global: {
         plugins: [vuetify],
         components: {
@@ -421,6 +528,61 @@ describe('plugin-shell local runtime', () => {
     const caps = await capturedHostSdk!.native!.device.getCapabilities()
     expect(caps.platform).toBe('ios')
     expect(caps.capabilities).toContain('audio.record')
+    expect(caps.features).toBeUndefined()
+    includeFeatureReport = true
+    const detailedCaps = await capturedHostSdk!.native!.device.getCapabilities()
+    expect(detailedCaps.features?.['device.notify']).toEqual(notificationFeature)
+    expect(detailedCaps.features?.['device.pickMedia']).toEqual(pickerFeature)
+    expect(detailedCaps.features?.['device.scanCode']).toEqual(scannerFeature)
+
+    // 扫码内容保留前导零；提示不裁剪，取消与相机失败在正式 SDK 桥中保持区分。
+    const scanPrompt = '  合成扫码 😀  '
+    const scanned = await capturedHostSdk!.native!.device.scanCode({ prompt: scanPrompt })
+    expect(scanned).toEqual({ cancelled: false, value: '001234567890', format: 'CODE_128' })
+    expect(sentMessages.find(message => message.type === 'device.scanCode')?.payload.prompt).toBe(scanPrompt)
+    scanOutcome = 'cancelled'
+    expect(await capturedHostSdk!.native!.device.scanCode()).toEqual({ cancelled: true })
+    scanOutcome = 'failed'
+    await expect(capturedHostSdk!.native!.device.scanCode()).rejects.toMatchObject({ code: 'SCAN_FAILED', status: 500 })
+
+    // 系统选择参数原样传递，零字节合法结果、用户取消和读取失败保持不同结局。
+    const picked = await capturedHostSdk!.native!.device.pickMedia({
+      source: 'camera',
+      mediaType: 'any',
+      multiple: true,
+      maxCount: 2,
+      includeBase64: false,
+    })
+    expect(picked.files[0]).toEqual({
+      name: 'actual.png',
+      mimeType: 'image/png',
+      sizeBytes: 24,
+      truncated: false,
+    })
+    expect(sentMessages.find(message => message.type === 'device.pickMedia')?.payload).toMatchObject({
+      source: 'camera',
+      mediaType: 'any',
+      multiple: true,
+      maxCount: 2,
+      includeBase64: false,
+    })
+    expect((await capturedHostSdk!.native!.device.pickFile()).files[0]).toEqual({
+      name: 'empty.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 0,
+      base64: '',
+      truncated: false,
+    })
+    pickerOutcome = 'cancelled'
+    expect(await capturedHostSdk!.native!.device.pickFile({ accept: [' .PdF ', 'image/png'], multiple: true })).toEqual(
+      { cancelled: true, files: [] },
+    )
+    expect(sentMessages.filter(message => message.type === 'device.pickFile').at(-1)?.payload.accept).toEqual([
+      ' .PdF ',
+      'image/png',
+    ])
+    pickerOutcome = 'failed'
+    await expect(capturedHostSdk!.native!.device.pickFile()).rejects.toMatchObject({ code: 'READ_FAILED', status: 500 })
 
     const recStart = await capturedHostSdk!.native!.audio.startRecord({ format: 'm4a', metering: true })
     expect(recStart.recordingId).toBe('rec_1')
@@ -488,6 +650,37 @@ describe('plugin-shell local runtime', () => {
     expect((await capturedHostSdk!.native!.media.playNative({ storage: 'local', path: '/a.mp3' })).launched).toBe(true)
     expect((await capturedHostSdk!.native!.device.readClipboard()).text).toBe('hello-native')
     expect((await capturedHostSdk!.native!.device.keepAwake(true)).enabled).toBe(true)
+    const share = await capturedHostSdk!.native!.device.share({ text: '合成分享' })
+    expect(share).toEqual({ outcome: 'opened', completed: false, cancelled: false })
+    expect(sentMessages.find(message => message.type === 'device.share')?.payload.text).toBe('合成分享')
+    const notification = await capturedHostSdk!.native!.device.notify({ title: '合成通知', delaySec: 12 })
+    expect(notification).toEqual({ scheduled: true, id: 'fixture-notice', mechanism: 'process', persistent: false })
+    const notificationRequest = sentMessages.find(message => message.type === 'device.notify')
+    expect(notificationRequest?.payload.delaySec).toBe(12)
+    window.__mpPluginHostReceive?.({
+      protocol: PLUGIN_HOST_PROTOCOL,
+      major: PLUGIN_HOST_PROTOCOL_MAJOR,
+      type: 'device.event',
+      payload: {
+        event: 'device.notify.error',
+        data: {
+          requestId: notificationRequest?.payload.requestId,
+          id: 'fixture-notice',
+          code: 'NOTIFY_FAILED',
+          message: '系统未能提交通知',
+        },
+      },
+    })
+    expect(receivedNativeEvents.at(-1)).toEqual({
+      event: 'device.notify.error',
+      data: {
+        requestId: notificationRequest?.payload.requestId,
+        id: 'fixture-notice',
+        code: 'NOTIFY_FAILED',
+        message: '系统未能提交通知',
+      },
+    })
+    expect(receivedEvents).toHaveLength(3)
     expect(
       await capturedHostSdk!.native!.widget!.update({
         widgetKey: 'status',
@@ -499,7 +692,7 @@ describe('plugin-shell local runtime', () => {
     expect((await capturedHostSdk!.native!.widget!.list()).widgets).toHaveLength(1)
     expect((await capturedHostSdk!.native!.widget!.remove('status')).removed).toBe(true)
 
-    // Unmount clears device event listeners
+    // 卸载后通用与音频事件订阅都应失效。
     window.__mpPluginHostReceive?.({
       protocol: PLUGIN_HOST_PROTOCOL,
       major: PLUGIN_HOST_PROTOCOL_MAJOR,
@@ -516,8 +709,7 @@ describe('plugin-shell local runtime', () => {
       },
     })
     expect(receivedEvents).toHaveLength(3)
-
-    wrapper.unmount()
+    expect(receivedNativeEvents).toHaveLength(4)
   })
 
   it('delegates nav.back with 300ms timeout protection, protects __mpPluginHostReceive from overwrite, and supports close/minimize/capsule APIs', async () => {
@@ -596,7 +788,7 @@ describe('plugin-shell local runtime', () => {
     })
     remoteMocks.getFederationRemote.mockResolvedValue({ default: MusicLikePlugin })
 
-    const wrapper = mount(PluginShellHost, {
+    mount(PluginShellHost, {
       global: {
         plugins: [vuetify],
         components: {
@@ -755,8 +947,6 @@ describe('plugin-shell local runtime', () => {
     })
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(sentMessages.find(m => m.type === 'nav.backResult')?.payload.handled).toBe(false)
-
-    wrapper.unmount()
   })
 
   it('registers lightweight shell global components and wires full shared SCSS baseline', () => {

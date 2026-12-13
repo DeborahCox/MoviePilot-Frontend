@@ -536,28 +536,33 @@ export interface PluginNativeMediaPlayOptions {
 export interface PluginNativeMediaPlayResult {
     launched: boolean;
 }
+/** 选择器实际表示；返回字节时完整且不超过 15 MiB，元数据模式可报告更大的文件。 */
 export interface PluginNativePickedFile {
     name: string;
     mimeType: string;
     sizeBytes: number;
     base64?: string;
-    truncated?: boolean;
+    truncated?: false;
     width?: number;
     height?: number;
     durationMs?: number;
 }
+/** 媒体选择；相机单次最多一份，any 允许图片或视频，来源不可静默替换。 */
 export interface PluginNativePickMediaOptions {
     source?: 'library' | 'camera';
     mediaType?: 'image' | 'video' | 'any';
     multiple?: boolean;
+    /** 结果上限为 1…20 整数；多选默认 9，单选最多 1，读取前按选择顺序截取。 */
     maxCount?: number;
     includeBase64?: boolean;
 }
+/** 文件选择；accept 各项 OR 匹配，支持精确或通配 MIME、扩展名，忽略大小写及首尾空白。 */
 export interface PluginNativePickFileOptions {
     accept?: string[];
     multiple?: boolean;
     includeBase64?: boolean;
 }
+/** 只有明确用户取消才 cancelled=true；成功 files 非空，读取或类型失败以错误拒绝。 */
 export interface PluginNativePickResult {
     cancelled: boolean;
     files: PluginNativePickedFile[];
@@ -570,6 +575,24 @@ export interface PluginNativeShareOptions {
     mimeType?: string;
     fileName?: string;
 }
+/** 原生分享结果；旧宿主没有 outcome 时仍可按布尔字段兼容读取。 */
+export type PluginNativeShareResult = {
+    outcome: 'completed';
+    completed: true;
+    cancelled: false;
+} | {
+    outcome: 'opened' | 'copied';
+    completed: false;
+    cancelled: false;
+} | {
+    outcome: 'cancelled';
+    completed: false;
+    cancelled: true;
+} | {
+    outcome?: undefined;
+    completed: boolean;
+    cancelled?: boolean;
+};
 export interface PluginNativeSaveMediaOptions {
     base64?: string;
     apiPath?: string;
@@ -577,21 +600,61 @@ export interface PluginNativeSaveMediaOptions {
     mimeType?: string;
     fileName?: string;
 }
+/** 本地通知请求；delaySec 为非负秒数，平台不支持延时时会明确拒绝。 */
 export interface PluginNativeNotifyOptions {
     title: string;
     body?: string;
     id?: string;
     delaySec?: number;
 }
-export interface PluginNativeScanCodeResult {
-    cancelled: boolean;
-    value?: string;
-    format?: string;
+/** 已接纳通知的调度机制；scheduled 不承诺系统实际展示，旧宿主可能省略机制字段。 */
+export type PluginNativeNotifyResult = {
+    scheduled: true;
+    id: string;
+    mechanism: 'system';
+    persistent: true;
+} | {
+    scheduled: true;
+    id: string;
+    mechanism: 'process';
+    persistent: false;
+} | {
+    scheduled: boolean;
+    id: string;
+    mechanism?: undefined;
+    persistent?: undefined;
+};
+/** 三端单次扫码的稳定格式名；软件格式能力与当前设备条件分别报告。 */
+export type PluginNativeScanCodeFormat = 'QR_CODE' | 'EAN_8' | 'EAN_13' | 'CODE_128' | 'CODE_39' | 'PDF_417' | 'AZTEC' | 'DATA_MATRIX';
+/** 提示原样显示；显式值为 1…200 Unicode 码点且非全空白，不自动打开扫码内容。 */
+export interface PluginNativeScanCodeOptions {
+    prompt?: string;
 }
+/** 只有明确用户取消才 cancelled=true；相机或解码失败以桥错误拒绝。 */
+export type PluginNativeScanCodeResult = {
+    cancelled: true;
+    value?: never;
+    format?: never;
+} | {
+    cancelled: false;
+    value: string;
+    format: PluginNativeScanCodeFormat;
+};
 export interface PluginNativeAuthResult {
     authenticated: boolean;
     biometryType?: string;
 }
+/** 按方法描述平台支持、参数限制与权限；对应共享设备合同的 FeatureReport。 */
+export interface PluginNativeFeatureCapability {
+    support: 'supported' | 'partial' | 'unsupported' | 'unavailable';
+    parameters: Record<string, 'supported' | 'unsupported' | 'unavailable'>;
+    permission?: PluginNativePermissionStatus;
+    /** 扫码格式的实现 / 设备状态；conditional 表示实际相机格式尚待探测或受设备条件影响。 */
+    formats?: Record<PluginNativeScanCodeFormat, 'supported' | 'conditional' | 'unsupported' | 'unavailable'>;
+    resultObservation?: 'completed' | 'opened' | 'copied' | 'scheduled' | 'direct' | 'none';
+    limitations: string[];
+}
+/** 兼容旧宿主能力数组；详细报告按方法读取，缺失时不能推断参数已获支持。 */
 export interface PluginNativeCapabilitiesSnapshot {
     platform: 'ios' | 'android' | 'harmony';
     osVersion: string;
@@ -600,6 +663,7 @@ export interface PluginNativeCapabilitiesSnapshot {
     networkType: string;
     isDark: boolean;
     capabilities: string[];
+    features?: Record<string, PluginNativeFeatureCapability>;
 }
 export interface PluginNativeDeviceInfo {
     platform: 'ios' | 'android' | 'harmony';
@@ -614,7 +678,7 @@ export interface PluginNativeDeviceInfo {
     pixelRatio: number;
 }
 export interface PluginNativeDeviceEvent {
-    event: 'audio.record.state' | 'audio.record.level' | 'audio.play.state' | 'audio.play.progress' | 'audio.play.spectrum' | 'audio.play.ended' | 'audio.play.error' | 'audio.remoteCommand' | 'audio.systemVolume' | 'capsule.action' | 'capsule.state' | 'widget.action' | string;
+    event: 'device.notify.error' | 'audio.record.state' | 'audio.record.level' | 'audio.play.state' | 'audio.play.progress' | 'audio.play.spectrum' | 'audio.play.ended' | 'audio.play.error' | 'audio.remoteCommand' | 'audio.systemVolume' | 'capsule.action' | 'capsule.state' | 'widget.action' | string;
     data: Record<string, unknown>;
 }
 export type PluginWidgetKind = 'metrics' | 'list' | 'poster' | 'nowPlaying' | 'custom';
@@ -776,25 +840,19 @@ export interface PluginNativeDeviceServices {
     readClipboard(): Promise<{
         text: string;
     }>;
-    share(options: PluginNativeShareOptions): Promise<{
-        completed: boolean;
-        cancelled?: boolean;
-    }>;
+    /** completed 表示系统确认完成；opened/copied 分别只表示打开 chooser 或写入剪贴板。 */
+    share(options: PluginNativeShareOptions): Promise<PluginNativeShareResult>;
     keepAwake(enabled: boolean): Promise<{
         enabled: boolean;
     }>;
-    notify(options: PluginNativeNotifyOptions): Promise<{
-        scheduled: boolean;
-        id: string;
-    }>;
+    /** process 调度在进程结束后失效；稍后的系统提交失败经 device.notify.error 回报。 */
+    notify(options: PluginNativeNotifyOptions): Promise<PluginNativeNotifyResult>;
     pickMedia(options?: PluginNativePickMediaOptions): Promise<PluginNativePickResult>;
     pickFile(options?: PluginNativePickFileOptions): Promise<PluginNativePickResult>;
     saveMedia(options: PluginNativeSaveMediaOptions): Promise<{
         saved: boolean;
     }>;
-    scanCode(options?: {
-        prompt?: string;
-    }): Promise<PluginNativeScanCodeResult>;
+    scanCode(options?: PluginNativeScanCodeOptions): Promise<PluginNativeScanCodeResult>;
     authenticate(options?: {
         reason?: string;
     }): Promise<PluginNativeAuthResult>;

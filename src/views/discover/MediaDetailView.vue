@@ -38,7 +38,7 @@ import { buildUserPermissionContext, hasPermission } from '@/utils/permission'
 import { useGlobalSettingsStore } from '@/stores'
 import { openMediaServerItem, openDoubanApp } from '@/utils/appDeepLink'
 import { openSharedDialog } from '@/composables/useSharedDialog'
-import { getDisplayImageUrl } from '@/utils/imageUtils'
+import { getDisplayImageUrl, getTmdbImageUrl } from '@/utils/imageUtils'
 import { clearContentBackdrop, setContentBackdrop } from '@/composables/useContentBackdrop'
 import type { ContentBackdropKind } from '@/composables/useContentBackdrop'
 import {
@@ -872,7 +872,7 @@ function getLetterboxdLink() {
 // 拼装集图片地址
 function getEpisodeImage(stillPath: string) {
   if (!stillPath) return ''
-  return `https://${globalSettings.TMDB_IMAGE_DOMAIN}/t/p/w500${stillPath}`
+  return getTmdbImageUrl(stillPath, 'w500', globalSettings.TMDB_IMAGE_DOMAIN)
 }
 
 // TMDB图片转换为w500大小

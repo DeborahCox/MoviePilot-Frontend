@@ -38,27 +38,13 @@
     }
   },
   "src/ace-config.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 24
-    },
-    "no-useless-escape": {
-      "count": 4
-    },
-    "sonarjs/empty-string-repetition": {
-      "count": 1
-    },
     "sonarjs/super-linear-regex": {
-      "count": 9
+      "count": 5
     }
   },
   "src/components/agent/AgentAssistantEntry.vue": {
     "sonarjs/super-linear-regex": {
       "count": 1
-    }
-  },
-  "src/components/agent/AgentAssistantPanel.vue": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 7
     }
   },
   "src/components/cards/PluginMixedSortCard.vue": {
@@ -354,11 +340,6 @@
       "count": 1
     },
     "sonarjs/no-ignored-exceptions": {
-      "count": 2
-    }
-  },
-  "src/stores/global.ts": {
-    "@typescript-eslint/no-explicit-any": {
       "count": 2
     }
   },
