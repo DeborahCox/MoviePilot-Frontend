@@ -477,8 +477,12 @@ describe('FullCalendarView', () => {
     expect(await screen.findByText('Zulu剧集')).toBeInTheDocument()
     expect(screen.getByText('Alpha电影')).toBeInTheDocument()
     expect(screen.getByText('第1-2集')).toBeInTheDocument()
+    expect(screen.queryByText('部分入库 (2/4)')).not.toBeInTheDocument()
+    const tvCard = screen.getByText('Zulu剧集').closest('.calendar-event-card') as HTMLElement
+    expect(tvCard).toHaveAttribute('aria-label', expect.stringContaining('第一集 / 第二集'))
+    await fireEvent.focus(tvCard)
+    expect(await screen.findByText('第一集 / 第二集')).toBeInTheDocument()
     expect(screen.getByText('部分入库 (2/4)')).toBeInTheDocument()
-    expect(document.querySelector('.calendar-event-card[title*="第一集 / 第二集"]')).toBeInTheDocument()
     expect(
       Array.from(document.querySelectorAll('.calendar-event-title')).map(element => element.textContent?.trim()),
     ).toEqual(['较早电影', 'Alpha电影', 'Zulu剧集'])
@@ -570,7 +574,7 @@ describe('FullCalendarView', () => {
             ? queryMobileCalendarEventCard(subscribe.name)
             : screen.getByText(subscribe.name).closest('.calendar-event-card')
         expect(card).toHaveClass(width < 960 ? 'mobile-calendar-event-card--complete' : 'calendar-event-card--complete')
-        expect(card).toHaveAttribute('title', expect.stringContaining('已入库 6/8'))
+        expect(card).toHaveAttribute(width < 960 ? 'title' : 'aria-label', expect.stringContaining('已入库 6/8'))
       })
       await waitFor(() => expect(document.querySelector('[role="status"]')).not.toBeInTheDocument())
       expect(filesRequest).not.toHaveBeenCalled()
@@ -635,11 +639,14 @@ describe('FullCalendarView', () => {
 
     await renderCalendar()
 
-    await screen.findByText(subscribe.name)
-    expect(screen.getByText('未入库 (2/4)')).toBeInTheDocument()
+    const card = (await screen.findByText(subscribe.name)).closest('.calendar-event-card') as HTMLElement
+    expect(card).toHaveClass('calendar-event-card--none')
+    await fireEvent.focus(card)
+    expect(await screen.findByText('未入库 (2/4)')).toBeInTheDocument()
     await waitFor(() => expect(filesRequest).toHaveBeenCalledOnce())
     await waitFor(() => expect(document.querySelector('[role="status"]')).not.toBeInTheDocument())
     resolveFiles?.()
+    await waitFor(() => expect(card).toHaveClass('calendar-event-card--partial'))
     await waitFor(() => expect(screen.getByText('部分入库 (2/4)')).toBeInTheDocument())
   })
 
@@ -666,10 +673,12 @@ describe('FullCalendarView', () => {
 
     await renderCalendar()
 
-    await screen.findByText(subscribe.name)
+    const card = (await screen.findByText(subscribe.name)).closest('.calendar-event-card') as HTMLElement
     await waitFor(() => expect(filesRequest).toHaveBeenCalledOnce())
     await waitFor(() => expect(document.querySelector('[role="status"]')).not.toBeInTheDocument())
-    expect(screen.getByText('已入库 (6/8)')).toBeInTheDocument()
+    expect(card).toHaveClass('calendar-event-card--complete')
+    await fireEvent.focus(card)
+    expect(await screen.findByText('已入库 (6/8)')).toBeInTheDocument()
   })
 
   it('uses media-library episode details when subscription facts lag behind aggregate progress', async () => {
@@ -704,13 +713,14 @@ describe('FullCalendarView', () => {
 
     await renderCalendar()
 
-    await screen.findByText('手动入库剧集')
+    const card = (await screen.findByText('手动入库剧集')).closest('.calendar-event-card') as HTMLElement
     await waitFor(() => expect(filesRequest).toHaveBeenCalledOnce())
-    expect(screen.getByText('未入库 (96/129)')).toBeInTheDocument()
+    expect(card).toHaveClass('calendar-event-card--none')
+    await fireEvent.focus(card)
+    expect(await screen.findByText('未入库 (96/129)')).toBeInTheDocument()
     resolveFiles?.()
+    await waitFor(() => expect(card).toHaveClass('calendar-event-card--complete'))
     await waitFor(() => expect(screen.getByText('已入库 (96/129)')).toBeInTheDocument())
-    const card = screen.getByText('手动入库剧集').closest('.calendar-event-card')
-    expect(card).toHaveClass('calendar-event-card--complete')
   })
 
   it('limits background media-library detail requests', async () => {
@@ -1128,13 +1138,13 @@ describe('FullCalendarView', () => {
         expect(unstartedCards).toHaveLength(2)
         unstartedCards.forEach(card => {
           expect(card).toHaveClass('calendar-event-card--none')
-          expect(card).toHaveAttribute('title', expect.stringContaining('已入库 0/22'))
+          expect(card).toHaveAttribute('aria-label', expect.stringContaining('已入库 0/22'))
         })
 
         const recordedCards = screen.getAllByText('起始集部分入库剧').map(node => node.closest('.calendar-event-card'))
         expect(recordedCards).toHaveLength(2)
         expect(recordedCards[0]).toHaveClass('calendar-event-card--complete')
-        expect(recordedCards[0]).toHaveAttribute('title', expect.stringContaining('已入库 12/211'))
+        expect(recordedCards[0]).toHaveAttribute('aria-label', expect.stringContaining('已入库 12/211'))
         expect(recordedCards[1]).toHaveClass('calendar-event-card--none')
       })
       expect(filesRequest).not.toHaveBeenCalled()
@@ -1183,8 +1193,99 @@ describe('FullCalendarView', () => {
       expect(cards).toHaveLength(2)
       expect(cards[0]).toHaveClass('calendar-event-card--none')
       expect(cards[1]).toHaveClass('calendar-event-card--complete')
-      expect(cards[1]).toHaveAttribute('title', expect.stringContaining('已入库 1/22'))
+      expect(cards[1]).toHaveAttribute('aria-label', expect.stringContaining('已入库 1/22'))
     })
     expect(filesRequest).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    { label: 'desktop', width: 1280 },
+    { label: 'mobile', width: 390 },
+  ])('navigates to the media detail page when clicking a $label calendar card', async ({ width }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-07-23T12:00:00+08:00'))
+    setViewport(width)
+    const subscribe = tvSubscribe(3961, '点击跳转剧集', {
+      media_source: 'themoviedb',
+      media_id: '88001',
+      year: '2026',
+    })
+    const episodes = [createTmdbEpisode({ air_date: '2026-07-23', episode_number: 1, name: '首集' })]
+    const detailFallback = vi.fn()
+    server.use(
+      http.get('http://localhost/api/v1/subscribe/calendar', () =>
+        apiJson({ items: [{ subscribe, date: '2026-07-23', episodes }], total: 1 }),
+      ),
+      http.get('http://localhost/api/v1/subscribe/3961', () => {
+        detailFallback()
+        return apiJson(subscribe)
+      }),
+    )
+
+    const { router } = await renderCalendar()
+
+    const card =
+      width < 960
+        ? await waitFor(() => {
+            const found = queryMobileCalendarEventCard('点击跳转剧集')
+            expect(found).toBeInTheDocument()
+            return found as HTMLElement
+          })
+        : ((await screen.findByText('点击跳转剧集')).closest('.calendar-event-card') as HTMLElement)
+    await fireEvent.click(card)
+
+    await waitFor(() =>
+      expect(router.currentRoute.value).toMatchObject({
+        path: '/media',
+        query: {
+          media_source: 'themoviedb',
+          media_id: '88001',
+          title: '点击跳转剧集',
+          year: '2026',
+          type: '电视剧',
+        },
+      }),
+    )
+    expect(detailFallback).not.toHaveBeenCalled()
+  })
+
+  it('resolves subscription media identity on click when an older backend calendar payload omits it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-07-23T12:00:00+08:00'))
+    const subscribe = movieSubscribe(3962, '旧版日历电影', {
+      media_source: 'douban',
+      media_id: 'db-9901',
+      year: '2025',
+    })
+    const legacyCalendarSubscribe = { ...subscribe, media_source: undefined, media_id: undefined }
+    const detailRequest = vi.fn()
+    server.use(
+      http.get('http://localhost/api/v1/subscribe/calendar', () =>
+        apiJson({ items: [{ subscribe: legacyCalendarSubscribe, date: '2026-07-23', episodes: [] }], total: 1 }),
+      ),
+      http.get('http://localhost/api/v1/subscribe/3962', () => {
+        detailRequest()
+        return apiJson(subscribe)
+      }),
+    )
+
+    const { router } = await renderCalendar()
+
+    const card = (await screen.findByText('旧版日历电影')).closest('.calendar-event-card') as HTMLElement
+    await fireEvent.keyDown(card, { key: 'Enter' })
+
+    await waitFor(() =>
+      expect(router.currentRoute.value).toMatchObject({
+        path: '/media',
+        query: {
+          media_source: 'douban',
+          media_id: 'db-9901',
+          title: '旧版日历电影',
+          year: '2025',
+          type: '电影',
+        },
+      }),
+    )
+    expect(detailRequest).toHaveBeenCalledOnce()
   })
 })
