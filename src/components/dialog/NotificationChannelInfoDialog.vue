@@ -1335,6 +1335,24 @@ onMounted(() => {
                 prepend-inner-icon="mdi-key"
               />
             </VCol>
+            <VCol v-if="!isConnectionFieldLocked('QQ_GROUP_CONTEXT')" cols="12" md="6">
+              <VSwitch
+                v-model="notificationInfo.config.QQ_GROUP_CONTEXT"
+                :disabled="saving"
+                :label="t('notification.qqbot.groupContext')"
+                :hint="t('notification.qqbot.groupContextHint')"
+                persistent-hint
+              />
+            </VCol>
+            <VCol v-if="editableConnectionFields?.includes('QQ_TASK_RESULT_TO_GROUP')" cols="12" md="6">
+              <VSwitch
+                v-model="notificationInfo.config.QQ_TASK_RESULT_TO_GROUP"
+                :disabled="saving"
+                :label="t('notification.qqbot.taskResultToGroup')"
+                :hint="t('notification.qqbot.taskResultToGroupHint')"
+                persistent-hint
+              />
+            </VCol>
             <VCol v-if="!connectionOnly" cols="12" md="6">
               <VTextField
                 v-model="notificationInfo.config.QQ_OPENID"

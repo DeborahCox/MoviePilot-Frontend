@@ -1583,6 +1583,11 @@ export default {
       groupOpenId: 'Group OpenID',
       groupOpenIdHint: 'Default group openid (group chat), use either this or User OpenID',
       groupOpenIdPlaceholder: 'Group openid',
+      groupContext: 'QQ group chat context',
+      groupContextHint:
+        'Requires permission to receive all group messages in QQ. Recent text is held in memory and shared with the agent when mentioned in that group.',
+      taskResultToGroup: 'Send scheduled task results to the group',
+      taskResultToGroupHint: 'All members of the original QQ group can see results from Agent tasks scheduled there.',
       admins: 'Admin Whitelist',
       adminsHint: 'User IDs that can use admin menu and commands, separated by commas',
       adminsPlaceholder: 'User IDs list, separated by commas',
