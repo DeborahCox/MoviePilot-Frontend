@@ -2279,7 +2279,7 @@ useNativePageHeader({
       rgba(var(--v-theme-background), 0) 50%,
       rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
     );
-  margin-block-start: calc(-70px - env(safe-area-inset-top));
+  margin-block-start: calc(-4.375rem - env(safe-area-inset-top));
 }
 
 .vue-media-back-image {
@@ -2375,7 +2375,7 @@ useNativePageHeader({
   border-radius: 9999px;
   background: var(--mp-success-soft);
   color: var(--mp-success-fg);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   font-weight: 600;
   line-height: 1.25rem;
   padding-inline: 0.625rem;
@@ -2399,14 +2399,14 @@ useNativePageHeader({
 }
 
 .media-title > h1 {
-  font-size: 1.5rem;
+  font-size: var(--mp-text-display);
   font-weight: 600;
   line-height: 2rem;
 }
 
 @media (width >= 1280px) {
   .media-title > h1 {
-    font-size: 2.25rem;
+    font-size: var(--mp-text-hero);
     line-height: 2.5rem;
   }
 }
@@ -2512,7 +2512,7 @@ a.crew-name {
 @media (width >= 1280px) {
   .media-attributes {
     justify-content: flex-start;
-    font-size: 1rem;
+    font-size: var(--mp-text-title);
     line-height: 1.5rem;
     margin-block-start: 0;
   }
@@ -2520,7 +2520,7 @@ a.crew-name {
 
 @media (width >= 640px) {
   .media-attributes {
-    font-size: 0.875rem;
+    font-size: var(--mp-text-body);
     line-height: 1.25rem;
   }
 }
@@ -2594,7 +2594,7 @@ a.crew-name {
 
 .episode-group-label {
   color: var(--mp-muted-fg);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   line-height: 1rem;
 }
 
@@ -2677,14 +2677,14 @@ a.crew-name {
 }
 
 .episode-group-option__title {
-  font-size: 0.875rem;
+  font-size: var(--mp-text-body);
   font-weight: 600;
   line-height: 1.125rem;
 }
 
 .episode-group-option__meta {
   color: var(--mp-muted-fg);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   line-height: 1rem;
 }
 
@@ -2730,7 +2730,7 @@ a.crew-name {
 
 .episode-group-current {
   color: var(--mp-muted-fg);
-  font-size: 0.8125rem;
+  font-size: var(--mp-text-subbody);
   line-height: 1.25rem;
 }
 
@@ -2770,7 +2770,7 @@ a.crew-name {
   }
 
   .episode-group-current {
-    font-size: 0.75rem;
+    font-size: var(--mp-text-caption);
   }
 }
 
@@ -2800,7 +2800,7 @@ a.crew-name {
   border: 1px solid var(--media-facts-divider);
   border-radius: var(--app-surface-radius);
   background-color: var(--mp-surface);
-  font-size: 0.875rem;
+  font-size: var(--mp-text-body);
   font-weight: 600;
   line-height: 1.25rem;
 }
@@ -3128,20 +3128,20 @@ a.crew-name {
 }
 
 .media-overview h2 {
-  font-size: 1.25rem;
+  font-size: var(--mp-text-page-title);
   font-weight: 600;
   line-height: 1.75rem;
 }
 
 @media (width >= 640px) {
   .media-overview h2 {
-    font-size: 1.5rem;
+    font-size: var(--mp-text-display);
     line-height: 2rem;
   }
 }
 
 .tagline {
-  font-size: 1.25rem;
+  font-size: var(--mp-text-page-title);
   font-style: italic;
   line-height: 1.75rem;
   margin-block-end: 1rem;
@@ -3149,7 +3149,7 @@ a.crew-name {
 
 @media (width >= 1024px) {
   .tagline {
-    font-size: 1.5rem;
+    font-size: var(--mp-text-display);
     line-height: 2rem;
   }
 }

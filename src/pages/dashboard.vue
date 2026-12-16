@@ -2103,7 +2103,7 @@ onBeforeUnmount(() => {
 }
 
 .dashboard-grid :deep(.v-card-title) {
-  font-size: 0.92rem;
+  font-size: var(--mp-text-body);
   font-weight: 650;
 }
 
@@ -2168,7 +2168,7 @@ onBeforeUnmount(() => {
 /* ApexCharts 会保留上一次容器高度；测高时只用最小绘图区参与计算，切断 resize 后高度逐轮放大的反馈。 */
 .dashboard-grid-item.has-fill-content.is-measuring-content :deep(.dashboard-chart-plot) {
   flex: 0 0 auto;
-  block-size: 120px;
+  block-size: 7.5rem;
   overflow: hidden;
 }
 
@@ -2193,11 +2193,11 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   border: 0;
-  border-radius: 4px;
-  block-size: 28px;
+  border-radius: 0.25rem;
+  block-size: 1.75rem;
   color: rgba(var(--v-theme-on-surface), 0.72);
   cursor: move;
-  inline-size: 28px;
+  inline-size: 1.75rem;
   inset-block-start: 8px;
   inset-inline-end: 8px;
 }
@@ -2212,13 +2212,13 @@ onBeforeUnmount(() => {
 }
 
 .dashboard-grid.is-editing :deep(.ui-resizable-s) {
-  block-size: 18px;
+  block-size: 1.125rem;
   inset-block-end: -4px;
 }
 
 .dashboard-grid.is-editing :deep(.ui-resizable-se) {
-  block-size: 24px;
-  inline-size: 24px;
+  block-size: 1.5rem;
+  inline-size: 1.5rem;
   inset-block-end: -4px;
   inset-inline-end: -4px;
 }

@@ -2295,7 +2295,7 @@ useNativePageHeader({
 .search-loading-state {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 1rem;
 }
 
 .search-loading-state.is-empty-loading {
@@ -2303,7 +2303,7 @@ useNativePageHeader({
 }
 
 .search-progress-card {
-  padding: 16px;
+  padding: 1rem;
   border: var(--app-grouped-list-border);
   backdrop-filter: var(--app-grouped-list-backdrop-filter);
   background:
@@ -2314,7 +2314,7 @@ useNativePageHeader({
 .progress-header {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 0.75rem;
 }
 
 .progress-icon-wrap {
@@ -2333,15 +2333,15 @@ useNativePageHeader({
   display: block;
   overflow: hidden;
   color: rgb(var(--v-theme-on-surface));
-  font-size: 1rem;
+  font-size: var(--mp-text-title);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .progress-tags {
-  gap: 6px;
-  margin-block-start: 8px;
+  gap: 0.375rem;
+  margin-block-start: 0.5rem;
 }
 
 .progress-tag {
@@ -2351,21 +2351,21 @@ useNativePageHeader({
 .progress-bar-container {
   display: flex;
   align-items: center;
-  margin-block-start: 14px;
+  margin-block-start: 0.875rem;
 }
 
 .progress-percentage {
   flex: 0 0 auto;
   color: var(--mp-primary-fg);
-  font-size: 0.95rem;
+  font-size: var(--mp-text-title);
   font-weight: 600;
-  min-inline-size: 44px;
+  min-inline-size: 2.75rem;
   text-align: end;
 }
 
 .search-skeleton-grid {
   display: grid;
-  gap: 16px;
+  gap: 1rem;
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
 }
 
@@ -2396,7 +2396,7 @@ useNativePageHeader({
 }
 
 .resource-page-header {
-  gap: 12px;
+  gap: 0.75rem;
 }
 
 .resource-page-header__copy {
@@ -2414,8 +2414,8 @@ useNativePageHeader({
 }
 
 .search-tag {
-  max-inline-size: min(100%, 220px);
-  font-size: 0.75rem;
+  max-inline-size: min(100%, 13.75rem);
+  font-size: var(--mp-text-caption);
 }
 
 .ai-action-group {
@@ -2433,11 +2433,11 @@ useNativePageHeader({
 
 .ai-action-group__primary {
   border-radius: var(--app-control-radius) 0 0 var(--app-control-radius) !important;
-  padding-inline: 14px 12px !important;
+  padding-inline: 0.875rem 0.75rem !important;
 }
 
 .ai-action-group__label {
-  font-size: 0.875rem;
+  font-size: var(--mp-text-body);
   font-weight: 600;
 }
 
@@ -2460,7 +2460,7 @@ useNativePageHeader({
 
 /* 列表视图样式 */
 .resource-list-container {
-  padding: 8px;
+  padding: 0.5rem;
 }
 
 .resource-list-container--desktop {
@@ -2477,20 +2477,20 @@ useNativePageHeader({
 }
 
 .resource-page-empty-state {
-  margin-block: 16px;
+  margin-block: 1rem;
 }
 
 @media (width <= 600px) {
   .resource-page-header {
-    gap: 8px;
+    gap: 0.5rem;
   }
 
   .search-loading-state {
-    gap: 12px;
+    gap: 0.75rem;
   }
 
   .search-progress-card {
-    padding: 12px;
+    padding: 0.75rem;
   }
 
   .progress-header {
@@ -2506,8 +2506,8 @@ useNativePageHeader({
   }
 
   .progress-percentage {
-    font-size: 0.85rem;
-    min-inline-size: 36px;
+    font-size: var(--mp-text-body);
+    min-inline-size: 2.25rem;
   }
 
   .progress-tags {

@@ -451,7 +451,7 @@ onMounted(() => {
 
 .user-card__avatar {
   border: 1px solid var(--mp-border);
-  border-radius: max(8px, calc(var(--app-control-radius, 12px) - 2px)) !important;
+  border-radius: max(0.5rem, calc(var(--app-control-radius, 0.75rem) - 2px)) !important;
   transition:
     filter 0.2s ease,
     opacity 0.2s ease;
@@ -520,7 +520,7 @@ onMounted(() => {
   overflow: hidden;
   flex: 0 1 auto;
   color: var(--mp-fg);
-  font-size: 0.9375rem;
+  font-size: var(--mp-text-title);
   font-weight: 600;
   line-height: 1.3;
   min-inline-size: 0;
@@ -536,7 +536,7 @@ onMounted(() => {
   overflow: hidden;
   flex: 0 99 auto;
   color: var(--mp-faint);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   font-weight: 400;
   line-height: 1.3;
   min-inline-size: 0;
@@ -558,7 +558,7 @@ onMounted(() => {
   align-items: center;
   border: 1px solid transparent;
   border-radius: 9999px;
-  font-size: 0.6875rem;
+  font-size: var(--mp-text-micro);
   font-weight: 500;
   gap: 0.1875rem;
   line-height: 1.2;
@@ -589,7 +589,7 @@ onMounted(() => {
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   font-weight: 500;
   gap: 0.3125rem;
   line-height: 1.2;
@@ -631,7 +631,7 @@ onMounted(() => {
 }
 
 .user-card__action {
-  border-radius: 7px !important;
+  border-radius: 0.4375rem !important;
   block-size: 1.5rem !important;
   color: var(--mp-muted-fg) !important;
   inline-size: 1.5rem !important;
@@ -677,10 +677,10 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--mp-border);
-  border-radius: 6px;
+  border-radius: 0.375rem;
   background: var(--mp-muted);
   color: var(--mp-muted-fg);
-  font-size: 0.6875rem;
+  font-size: var(--mp-text-micro);
   font-weight: 500;
   line-height: 1.25;
   padding-block: 0.125rem;
@@ -718,7 +718,7 @@ onMounted(() => {
 .user-card__email {
   overflow: hidden;
   color: var(--mp-muted-fg);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   line-height: 1.3;
   min-inline-size: 0;
   text-overflow: ellipsis;
@@ -740,7 +740,7 @@ onMounted(() => {
   display: inline-flex;
   align-items: center;
   color: var(--mp-muted-fg);
-  font-size: 0.75rem;
+  font-size: var(--mp-text-caption);
   gap: 0.25rem;
   line-height: 1.2;
   white-space: nowrap;
