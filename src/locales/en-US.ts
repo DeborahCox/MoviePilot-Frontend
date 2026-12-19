@@ -4976,6 +4976,8 @@ export default {
       searchPlaceholder: 'Search movies, TV shows and more...',
       recentSearches: 'Recent Searches',
       noRecentSearches: 'No recent search history',
+      clearRecentSearches: 'Clear history',
+      removeRecentSearch: 'Remove search “{keyword}”',
       functions: 'Functions',
       noFunctionsFound: 'No matching functions',
       plugins: 'Plugins',
