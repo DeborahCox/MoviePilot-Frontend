@@ -1424,8 +1424,7 @@ onMounted(() => {
               <VBtn
                 variant="text"
                 color="medium-emphasis"
-                size="x-small"
-                density="compact"
+                size="small"
                 class="recent-searches-clear"
                 @click.stop="clearRecentSearches"
               >

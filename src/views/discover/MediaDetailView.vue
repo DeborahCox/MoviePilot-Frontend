@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { getSharedConfiguration } from '@/api/configuration'
 import { hasFeaturePermission, PERMISSION_FEATURE } from '@/utils/permission'
-import { getMediaStatus, getMediaSubscribedSeasons } from '@/api/mediaStatus'
+import { getMediaSubscribeStatusKey, getMediaStatus, getMediaSubscribedSeasons } from '@/api/mediaStatus'
 import { listMediaServerClients } from '@/api/mediaServer'
 import type { MediaServerClient } from '@/api/types'
 import { getSharedData, invalidateSharedData, invalidateSharedDataKey } from '@/utils/sharedDataCache'
@@ -434,8 +434,8 @@ function hasMediaIdentity() {
 }
 
 // 生成当前媒体指定季的订阅状态缓存键
-function getSubscribeStatusKey(season: number | null = mediaDetail.value?.season ?? null) {
-  return `${getMediaId()}::${season ?? 'all'}`
+function getSubscribeStatusKey(season?: number | null) {
+  return getMediaSubscribeStatusKey(mediaDetail.value, season)
 }
 
 // 调用API查询详情
@@ -480,7 +480,7 @@ async function getMediaDetail() {
     if (mediaDetail.value.type === '电影') checkMovieSubscribed()
     else checkSeasonsSubscribed()
   } catch (error) {
-    console.error(error)
+    if (!isApiRequestCancellation(error)) console.error(error)
     detailLoadFailed.value = true
   } finally {
     isRefreshed.value = true
@@ -502,7 +502,7 @@ async function loadSeasonEpisodes(season: number) {
     )
     if (requestGeneration === seasonEpisodesRequestGeneration) seasonEpisodesInfo.value[season] = result || []
   } catch (error) {
-    console.error(error)
+    if (!isApiRequestCancellation(error)) console.error(error)
   }
 }
 
@@ -533,7 +533,7 @@ async function checkExists() {
     // 已入库才需要知道媒体服务器类型，用于展示 Plex 来源图标
     if (existsItemId.value) void loadMediaServerClients()
   } catch (error) {
-    console.error(error)
+    if (!isApiRequestCancellation(error)) console.error(error)
   }
 }
 
@@ -581,7 +581,7 @@ async function checkMovieSubscribed() {
     if (result.legacyFailures?.subscribe) throw new Error(result.legacyFailures.subscribe)
     isSubscribed.value = result.subscribed
   } catch (error) {
-    console.error(error)
+    if (!isApiRequestCancellation(error)) console.error(error)
   }
 }
 
@@ -1257,7 +1257,7 @@ async function openPlayEpisodePicker() {
     playEpisodeIdsFailed.value = true
     return
   }
-  const preferredSeason = mediaDetail.value.season
+  const preferredSeason = mediaDetail.value.season ?? undefined
   const season = preferredSeason !== undefined && seasons.includes(preferredSeason) ? preferredSeason : seasons[0]
   playEpisodeSeason.value = season
   if (!selectedEpisodeGroup.value) void loadSeasonEpisodes(season)
