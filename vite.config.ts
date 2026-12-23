@@ -12,7 +12,7 @@ import VueI18n from '@intlify/unplugin-vue-i18n/vite'
 import { resolve } from 'node:path'
 import { federation } from '@module-federation/vite'
 import topLevelAwait from 'vite-plugin-top-level-await'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { responsiveInputCoreComponentNames } from './src/plugins/vuetify/responsiveInputNames'
 import { nativePasskeyPage } from './scripts/native-passkey'
 import {
@@ -28,6 +28,17 @@ if (process.env.MOVIEPILOT_BUILD_VERSION && !/^v\d+\.\d+\.\d+(?:-\d+)?$/.test(ap
   throw new Error(`Invalid build version: ${appVersion}`)
 const buildTime = new Date().getTime().toString()
 const isTestMode = (mode: string) => mode === 'test' || process.env.VITEST === 'true'
+
+/** 使用压缩产物的内容版本，重复构建不因时间变化而使图标缓存失效。 */
+function getPluginIconRevision(): string {
+  const path = resolve(__dirname, 'public/plugin-icons-version.json')
+  if (!existsSync(path)) return ''
+  const { revision } = JSON.parse(readFileSync(path, 'utf8'))
+  if (typeof revision !== 'string' || (revision !== '' && !/^[a-f0-9]{16}$/.test(revision))) {
+    throw new Error('Invalid plugin icon asset revision')
+  }
+  return revision
+}
 
 // https://vitejs.dev/config/
 export default defineConfig(({ command, mode, isPreview }) => ({
@@ -76,6 +87,8 @@ export default defineConfig(({ command, mode, isPreview }) => ({
           rollupFormat: 'iife',
           maximumFileSizeToCacheInBytes: 10 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,webp,woff,woff2,ttf,otf,eot}'],
+          // 插件图标仅在实际展示时加载，避免登录即下载整个插件市场的图片。
+          globIgnores: ['**/plugin_icon/**'],
         },
         devOptions: {
           enabled: isPwaDevelopmentEnabled(mode, process.env.npm_lifecycle_event),
@@ -217,6 +230,9 @@ export default defineConfig(({ command, mode, isPreview }) => ({
     nativePasskeyPage(),
   ],
   define: {
+    ...(command === 'build' && !isTestMode(mode)
+      ? { __PLUGIN_ICON_REVISION__: JSON.stringify(getPluginIconRevision()) }
+      : {}),
     'process.env': {},
     '__APP_VERSION__': JSON.stringify(appVersion),
     '__BUILD_TIME__': JSON.stringify(buildTime),
