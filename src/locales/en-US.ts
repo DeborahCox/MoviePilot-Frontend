@@ -512,6 +512,15 @@ export default {
   },
   systemUpdate: {
     failedTitle: 'Update failed',
+    batchAvailableTitle: 'Updates available',
+    batchDownloadingTitle: 'Preparing updates',
+    batchInstallingTitle: 'Installing updates',
+    batchCount: '{count} updates',
+    applicationLabel: 'Application',
+    resourcesLabel: 'Site resources',
+    stateReady: 'Ready',
+    stateAvailable: 'Available',
+    stateFailed: 'Failed',
     downloadAllDescription:
       'Check and download the latest application, matching frontend and site resources before confirming a restart.',
     installAllDescription:
@@ -1637,13 +1646,8 @@ export default {
     },
   },
   agentAssistant: {
-    historyUnconfirmed: 'This turn is awaiting confirmation',
-    historyUnconfirmedLegacy: 'The server cannot confirm this turn',
-    historyUnconfirmedConflict: 'History conflict. Local content kept',
-    historyReadAgain: 'Read again',
-    historyServerOnly: 'Discard unconfirmed content and show server history',
-    historyBusyRunning: 'Reasoning in progress, available after it completes',
-    historyReadFailed: 'Failed to read history, please try again later',
+    continueChannel: 'Continue on Web',
+    continueFailed: 'Unable to continue this chat. Please try again later.',
 
     pet: {
       title: 'Assistant Avatar',

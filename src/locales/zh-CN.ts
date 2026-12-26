@@ -499,6 +499,15 @@ export default {
   },
   systemUpdate: {
     failedTitle: '更新失败',
+    batchAvailableTitle: '发现可用更新',
+    batchDownloadingTitle: '正在准备更新',
+    batchInstallingTitle: '正在安装更新',
+    batchCount: '{count} 项',
+    applicationLabel: '主程序',
+    resourcesLabel: '站点资源',
+    stateReady: '已就绪',
+    stateAvailable: '待下载',
+    stateFailed: '失败',
     downloadAllDescription: '检查并下载最新主程序、配套前端和站点资源，全部校验完成后再确认重启。',
     installAllDescription: '安装全部已下载的主程序、配套前端和站点资源，系统只重启一次。',
     applicationAvailableTitle: '发现 MoviePilot 主程序更新',
@@ -1592,13 +1601,8 @@ export default {
     },
   },
   agentAssistant: {
-    historyUnconfirmed: '本轮记录待确认',
-    historyUnconfirmedLegacy: '服务端未提供本轮确认',
-    historyUnconfirmedConflict: '记录有冲突，本地内容已保留',
-    historyReadAgain: '重新读取',
-    historyServerOnly: '放弃未确认内容，查看服务器记录',
-    historyBusyRunning: '推理进行中，完成后可操作',
-    historyReadFailed: '历史记录读取失败，请稍后重试',
+    continueChannel: '在 Web 继续',
+    continueFailed: '暂时无法接续此对话，请稍后重试',
 
     pet: {
       title: '助手形象',
