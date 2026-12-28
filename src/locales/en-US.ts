@@ -4080,6 +4080,7 @@ export default {
       fsProxyStallTimeoutHint:
         'How long a copy may make no progress at all. The check is based on whether progress advances rather than total elapsed time, so copying a large file for hours is never misjudged — only a completely stalled transfer is aborted. Only applies when "Isolate Local File Operations" is enabled. Takes effect immediately after saving.',
       tmdbLanguage: {
+        zh: 'Chinese',
         zhCN: 'Simplified Chinese',
         zhTW: 'Traditional Chinese',
         en: 'English',
@@ -4266,6 +4267,7 @@ export default {
         'Fallback User-Agent when a site has no custom User-Agent configured; leave empty to use system default',
       siteDataRefresh: 'Site Data Refresh',
       siteOptions: 'Site Options',
+      siteOptionsDesc: 'Configure site data refresh interval, browser emulation, and captcha OCR settings.',
       siteDataRefreshInterval: 'Site Data Refresh Interval',
       siteDataRefreshIntervalHint: 'Time interval for refreshing site user upload/download data',
       searchResourcePages: 'Search Resource Pages',
@@ -4274,6 +4276,7 @@ export default {
       readSiteMessage: 'Read Site Messages',
       readSiteMessageHint: 'Read site messages and send notifications when refreshing data',
       siteReset: 'Site Reset',
+      siteResetDesc: 'Remove all saved site data and re-sync from scratch. This action cannot be undone.',
       confirmReset: 'Confirm to delete all site data and resync.',
       confirmResetHint:
         'Delete all site data and resync from CookieCloud. Please clear all related site settings before this operation.',
@@ -4681,10 +4684,16 @@ export default {
       importNoId: 'Import failed! Found rules without IDs, may belong to priority rule groups!',
       importHasId: 'Import failed! Found rules with IDs, may belong to custom rules!',
       checkRules: 'Check for conflicts',
+      checkPanelTitle: 'Conflict & Combination Check',
+      checkPanelSingleDesc: 'Check current custom rules and priority groups for mutual exclusions or conflicts.',
       checkGroupOrder: 'Group order for simulation (optional)',
       checkGroupHint:
         'Select two or more groups to simulate filtering in that order. This order only applies to the check.',
       selectAllGroups: 'Select all in list order',
+      importAction: 'Import',
+      clearAction: 'Clear',
+      emptyCustomRules: 'No custom rules yet. Add or import rules below.',
+      emptyRuleGroups: 'No priority rule groups yet. Add or import groups below.',
       analysisWarnings: 'Rule analysis suggestions ({count})',
       chainLimited: 'Some combined conditions could not be evaluated',
       chainUnsupported: 'This server checks groups individually. Upgrade the server to check groups together.',
