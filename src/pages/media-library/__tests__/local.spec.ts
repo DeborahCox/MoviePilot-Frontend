@@ -6,6 +6,8 @@ import { renderWithProviders } from '@tests/support/render'
 import {
   defaultLocalSource,
   formatEpisodeCode,
+  formatVideoResolution,
+  formatVideoResolutionTier,
   hasLocalLibrary,
   LOCAL_SERVER,
   localResource,
@@ -35,6 +37,40 @@ describe('本地媒体库', () => {
     expect(formatEpisodeCode({ season_number: null, episode_number: null })).toBe('')
     expect(formatEpisodeCode({ season_number: 0, episode_number: 2 })).toBe('S00E02')
     expect(formatEpisodeCode({ season_number: null, episode_number: 120 })).toBe('E120')
+  })
+
+  it('到达六页后换用新的分页窗口，可返回且不重复请求分库与筛选项', async () => {
+    const offsets: number[] = []
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/filters')) return {}
+      if (url.endsWith('/browse')) {
+        const start = Number(params?.start_index)
+        offsets.push(start)
+        return {
+          items: [{ item_id: `movie-${start}`, title: `窗口影片 ${start}`, item_type: 'Movie' }],
+          total_count: 7,
+          has_more: start < 216,
+          next_start_index: start + 36,
+        }
+      }
+    })
+    const { container } = await renderWithProviders(Library, { initialRoute: '/media-library/local' })
+    expect(await screen.findByText('窗口影片 0')).toBeTruthy()
+    for (let page = 1; page < 6; page++) {
+      await fireEvent.click(await screen.findByRole('button', { name: '加载更多' }))
+      await waitFor(() => expect(offsets.at(-1)).toBe(page * 36))
+    }
+    await fireEvent.click(await screen.findByRole('button', { name: '下一页' }))
+    expect(await screen.findByText('窗口影片 216')).toBeTruthy()
+    expect(container.querySelector('.ll-virtual-grid')?.textContent).not.toContain('窗口影片 0')
+    expect(screen.queryByRole('button', { name: '加载更多' })).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: '上一页' }))
+    expect(await screen.findByText('窗口影片 0')).toBeTruthy()
+    expect(offsets).toEqual([0, 36, 72, 108, 144, 180, 216, 0])
+    expect(
+      calls.get.mock.calls.filter(([url]) => ['mediaserver/library', 'mediaserver/filters'].includes(url)),
+    ).toHaveLength(2)
   })
 
   it('版本选择区分同规格原画，兼容转码保留档位和字幕说明', () => {
@@ -516,7 +552,7 @@ describe('本地媒体库', () => {
     video.currentTime = 60
     Object.defineProperty(video, 'ended', { configurable: true, value: true })
     await fireEvent.ended(video)
-    await fireEvent.click(screen.getAllByRole('button', { name: 'Play' })[0])
+    await fireEvent.click(screen.getAllByRole('button', { name: '播放' })[0])
     await waitFor(() => expect(sessions).toBe(2))
     video.currentTime = 0
     await fireEvent.playing(video)
@@ -1219,5 +1255,207 @@ describe('本地媒体库', () => {
     await fireEvent.click(await screen.findByRole('button', { name: '雷霆公诉' }))
     await waitFor(() => expect(router.currentRoute.value.query.item).toBe('show-1'))
     expect(await screen.findByRole('heading', { name: '雷霆公诉' })).toBeTruthy()
+  })
+
+  it('按视频宽高推断裁切黑边宽银幕与竖屏片源的分辨率档位，并在详情与播放页正确展示 1080P', async () => {
+    expect(formatVideoResolutionTier(1920, 800)).toBe('1080P')
+    expect(formatVideoResolutionTier(3840, 1600)).toBe('4K')
+    expect(formatVideoResolutionTier(2560, 1068)).toBe('1440P')
+    expect(formatVideoResolutionTier(1280, 534)).toBe('720P')
+    expect(formatVideoResolutionTier(1440, 1080)).toBe('1080P')
+    expect(formatVideoResolutionTier(1080, 1920)).toBe('1080P')
+    expect(formatVideoResolutionTier(720, 480)).toBe('')
+    expect(formatVideoResolution(1920, 800)).toBe('1080P')
+    expect(formatVideoResolution(720, 480)).toBe('480P')
+    expect(formatVideoResolution(1920, undefined)).toBe('1080P')
+    expect(formatVideoResolution(640, undefined)).toBe('640px')
+
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'hope',
+          title: '希望',
+          item_type: 'Movie',
+          year: 2026,
+          media_sources: [
+            {
+              id: 'src1',
+              name: '希望 (2026) - 1080p',
+              container: 'mkv',
+              size: Math.round(9.4 * 1024 * 1024 * 1024),
+              streams: [{ type: 'video', width: 1920, height: 800, codec: 'h264', video_range: 'SDR' }],
+            },
+            {
+              id: 'src1_720',
+              name: '兼容播放 · 720p',
+              container: 'hls',
+            },
+          ],
+        }
+      }
+      if (url.endsWith('/stream-info')) {
+        return {
+          content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=hope',
+          play_session_id: 'ps-hope',
+          media_source_id: 'src1',
+          duration_ms: 600000,
+          subtitles: [],
+          chapters: [],
+        }
+      }
+      return { items: [], next_start_index: 0, has_more: false }
+    })
+
+    const detailView = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=movies&item=hope',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    expect(await screen.findByText(/1920 × 800 \(1080P\) · H264 · SDR/u)).toBeTruthy()
+    expect(await screen.findByText('1080P · H264 · MKV · 9.4 GB')).toBeTruthy()
+    expect(screen.queryByText(/\(720P\)|720P · H264/u)).toBeNull()
+    detailView.unmount()
+
+    await renderWithProviders(PlayerPage, {
+      initialRoute: '/media-library/play?item=hope&source=src1',
+    })
+    expect(await screen.findByText('希望 (2026)')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: '播放信息' }))
+    expect(await screen.findByText('1080P · H264')).toBeTruthy()
+    expect(screen.queryByText('720P · H264')).toBeNull()
+  })
+
+  it('点击播放画布空白区域切换控件显隐而不直接暂停，并清晰反馈底部功能按钮操作', async () => {
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    const playSpy = vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    const requestPip = vi.fn().mockRejectedValueOnce(new Error('denied')).mockResolvedValueOnce(undefined)
+    const webkitEnterFullscreen = vi.fn()
+    const origPipEnabled = Object.getOwnPropertyDescriptor(document, 'pictureInPictureEnabled')
+    const origFullscreenEnabled = Object.getOwnPropertyDescriptor(document, 'fullscreenEnabled')
+    const origRequestPip = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'requestPictureInPicture')
+    const origWebkitEnter = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'webkitEnterFullscreen')
+    Object.defineProperty(document, 'pictureInPictureEnabled', { configurable: true, value: true })
+    Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, value: false })
+    Object.defineProperty(HTMLVideoElement.prototype, 'requestPictureInPicture', {
+      configurable: true,
+      value: requestPip,
+    })
+    Object.defineProperty(HTMLVideoElement.prototype, 'webkitEnterFullscreen', {
+      configurable: true,
+      value: webkitEnterFullscreen,
+    })
+
+    try {
+      calls.post.mockResolvedValue({ reported: true })
+      calls.get.mockImplementation((url: string) => {
+        if (url.endsWith('/detail')) {
+          return {
+            item_id: 'm-hud',
+            title: '沙丘',
+            item_type: 'Movie',
+            media_sources: [
+              { id: 'src1', name: '原画 4K', container: 'mp4' },
+              { id: 'src2', name: '兼容播放 · 720p', container: 'hls' },
+            ],
+          }
+        }
+        return {
+          content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m-hud',
+          play_session_id: 'ps-hud',
+          media_source_id: 'src1',
+          duration_ms: 120_000,
+          subtitles: [],
+          chapters: [],
+        }
+      })
+
+      const { container } = await renderWithProviders(PlayerPage, {
+        initialRoute: '/media-library/play?item=m-hud',
+      })
+      const video = container.querySelector('video')!
+      await waitFor(() => expect(video.src).toContain('/mediaserver/stream?'))
+      await fireEvent.playing(video)
+      pauseSpy.mockClear()
+      playSpy.mockClear()
+
+      const topBar = container.querySelector('.cinema-top-bar')!
+      const bottomBar = container.querySelector('.cinema-bottom-bar')!
+      expect(topBar.classList.contains('is-hidden')).toBe(false)
+      expect(bottomBar.classList.contains('is-hidden')).toBe(false)
+
+      // 单击空白画布应隐藏控件且不触发暂停
+      await fireEvent.click(video, { detail: 1 })
+      expect(topBar.classList.contains('is-hidden')).toBe(true)
+      expect(bottomBar.classList.contains('is-hidden')).toBe(true)
+      expect(pauseSpy).not.toHaveBeenCalled()
+
+      // 再次单击空白画布恢复控件，不改变播放状态
+      await fireEvent.click(video, { detail: 1 })
+      expect(topBar.classList.contains('is-hidden')).toBe(false)
+      expect(bottomBar.classList.contains('is-hidden')).toBe(false)
+      expect(pauseSpy).not.toHaveBeenCalled()
+      expect(playSpy).not.toHaveBeenCalled()
+
+      // 暂停状态下点击空白画布也可隐藏与恢复控件
+      await fireEvent.pause(video)
+      expect(bottomBar.classList.contains('is-hidden')).toBe(false)
+      await fireEvent.click(video, { detail: 1 })
+      expect(bottomBar.classList.contains('is-hidden')).toBe(true)
+      await fireEvent.click(video, { detail: 1 })
+      expect(bottomBar.classList.contains('is-hidden')).toBe(false)
+
+      // 底部按钮带明确中文文案：版本、字幕、倍速、适应/铺满
+      expect(screen.getByRole('button', { name: '版本' }).textContent).toContain('版本')
+      expect(screen.getByRole('button', { name: '字幕' }).textContent).toContain('字幕')
+      const speedBtn = screen.getByRole('button', { name: '倍速' })
+      expect(speedBtn.textContent).toContain('倍速')
+
+      // 打开倍速菜单后点击空白区域仅关闭菜单，不隐藏控制栏
+      await fireEvent.click(speedBtn)
+      expect(screen.getByRole('button', { name: '1.5×' })).toBeTruthy()
+      await fireEvent.click(video, { detail: 1 })
+      expect(screen.queryByRole('button', { name: '1.5×' })).toBeNull()
+      expect(bottomBar.classList.contains('is-hidden')).toBe(false)
+
+      // 切换倍速后按钮直接展示当前倍速
+      await fireEvent.click(speedBtn)
+      await fireEvent.click(screen.getByRole('button', { name: '1.5×' }))
+      expect(speedBtn.textContent).toContain('1.5×')
+
+      // 画面比例按钮有高亮态、文案切换与居中反馈
+      const aspectBtn = screen.getByRole('button', { name: '铺满画面' })
+      expect(aspectBtn.textContent).toContain('适应')
+      await fireEvent.click(aspectBtn)
+      expect(video.classList.contains('cinema-video--cover')).toBe(true)
+      expect(screen.getByRole('button', { name: '适应画面' }).textContent).toContain('铺满')
+      expect(screen.getByText('铺满画面')).toBeTruthy()
+
+      // 元数据未就绪时点击画中画给出提示；就绪后拒绝也给出提示，成功则进入画中画
+      const pipBtn = screen.getByRole('button', { name: '画中画' })
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 0 })
+      await fireEvent.click(pipBtn)
+      expect(await screen.findByText('视频加载完成后可使用画中画')).toBeTruthy()
+
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 1 })
+      await fireEvent.click(pipBtn)
+      expect(requestPip).toHaveBeenCalledTimes(1)
+      expect(await screen.findByText('当前浏览器暂不支持画中画')).toBeTruthy()
+
+      await fireEvent.click(pipBtn)
+      expect(requestPip).toHaveBeenCalledTimes(2)
+
+      // 无标准全屏能力时自动回退到 iOS WebKit 视频全屏
+      await fireEvent.click(screen.getByRole('button', { name: '全屏' }))
+      expect(webkitEnterFullscreen).toHaveBeenCalledTimes(1)
+    } finally {
+      if (origPipEnabled) Object.defineProperty(document, 'pictureInPictureEnabled', origPipEnabled)
+      else delete (document as { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled
+      if (origFullscreenEnabled) Object.defineProperty(document, 'fullscreenEnabled', origFullscreenEnabled)
+      else delete (document as { fullscreenEnabled?: boolean }).fullscreenEnabled
+      if (origRequestPip) Object.defineProperty(HTMLVideoElement.prototype, 'requestPictureInPicture', origRequestPip)
+      else delete (HTMLVideoElement.prototype as { requestPictureInPicture?: unknown }).requestPictureInPicture
+      if (origWebkitEnter) Object.defineProperty(HTMLVideoElement.prototype, 'webkitEnterFullscreen', origWebkitEnter)
+      else delete (HTMLVideoElement.prototype as { webkitEnterFullscreen?: unknown }).webkitEnterFullscreen
+    }
   })
 })
