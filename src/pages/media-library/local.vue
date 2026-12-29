@@ -14,6 +14,7 @@ import { useNativePageHeader } from '@/native/page'
 import { getLocalLibraryTabs } from '@/router/i18n-menu'
 import { useUserStore } from '@/stores'
 import {
+  defaultLocalSource,
   formatEpisodeCode,
   localScanTitle,
   localSourceChoices,
@@ -48,6 +49,8 @@ interface MediaStream {
 /** 可播放版本信息。 */
 interface MediaSource {
   id: string
+  /** 同一原画对应的自适应版本，由服务端按存储权限提供。 */
+  compatible_source_id?: string
   name?: string
   container?: string
   size?: number
@@ -391,10 +394,35 @@ const isAudioDetail = computed(() => detail.value?.item_type === 'Audio')
 const isEpisodeLandscapeHero = computed(
   () => detail.value?.item_type === 'Episode' && Boolean(detail.value.thumb || detail.value.backdrop),
 )
+/** 单集与分季详情页的所属剧集名称，用于避免页面标题只显示「第 xx 集 / 第 x 季」。 */
+const detailSeriesName = computed(() => {
+  const target = currentItem.value
+  if (!target || (target.item_type !== 'Episode' && target.item_type !== 'Season')) return ''
+  return target.series_name?.trim() || ''
+})
+/** 单集详情页的所属季标签（优先使用服务端返回的季名称，其次按季号兜底）。 */
+const detailSeasonLabel = computed(() => {
+  const target = currentItem.value
+  if (!target || target.item_type !== 'Episode') return ''
+  const named = target.season_name?.trim()
+  if (named && named !== detailSeriesName.value) return named
+  if (typeof target.season_number === 'number' && Number.isFinite(target.season_number)) {
+    return target.season_number === 0 ? t('media.specials') : t('media.seasonNumber', { number: target.season_number })
+  }
+  return ''
+})
+/** 顶部导航/原生标题栏展示文案：单集与分季自动补齐剧名，避免滚动后上下文丢失。 */
+const detailHeaderTitle = computed(() => {
+  const target = currentItem.value
+  const title = target?.title?.trim() || ''
+  const series = detailSeriesName.value
+  if (series && title && !title.includes(series)) return `${series} · ${title}`
+  return target?.title
+})
 const hasMiniAudio = computed(() => audioQueue.value.length > 0 && Boolean(audioCurrentId.value))
 
 useNativePageHeader({
-  title: () => (isDetailView.value ? currentItem.value?.title : undefined),
+  title: () => (isDetailView.value ? detailHeaderTitle.value : undefined),
 })
 
 /** 详情页沉浸头部下方的精简属性列表（时长/季集数、类型流派、分级）。 */
@@ -901,6 +929,16 @@ function openItem(item: LocalLibraryCardItem) {
   void router.push({ path: base, query })
 }
 
+/** 跳转到当前单集或分季所属的剧集/分季，避免切换路由瞬间读取空对象。 */
+function openSeriesParent(kind: 'Series' | 'Season') {
+  const target = currentItem.value
+  if (!target) return
+  const itemId = kind === 'Series' ? target.series_id : target.season_id
+  const title = kind === 'Series' ? detailSeriesName.value : detailSeasonLabel.value
+  if (!itemId) return
+  openItem({ item_id: itemId, item_type: kind, title })
+}
+
 /** 将音乐条目转为迷你播放器曲目结构并直接开始播放。 */
 function playInMiniAudio(track: LocalLibraryCardItem, queueSource?: LocalLibraryCardItem[], fallbackCover?: string) {
   if (audioCurrentId.value === track.item_id && miniAudioRef.value) {
@@ -1299,7 +1337,7 @@ async function load(append = false, startOffset = 0) {
         const item = await api.get<Item>('mediaserver/detail', { params: { server, itemid } })
         if (sequence !== id) return
         if (['Movie', 'Episode', 'Audio'].includes(item.item_type)) {
-          source.value = item.media_sources?.[0]?.id ?? ''
+          source.value = defaultLocalSource(item.media_sources)
           detail.value = item
           if (item.item_type === 'Episode' && item.season_id) {
             const initialPage =
@@ -2061,6 +2099,36 @@ onBeforeUnmount(() => {
                   <VIcon icon="mdi-star" size="13" class="ll-meta-star" />
                   <span>{{ currentItem.rating.toFixed(1) }}</span>
                 </span>
+              </div>
+
+              <div v-if="detailSeriesName" class="ll-media-series">
+                <button
+                  v-if="currentItem.series_id"
+                  type="button"
+                  class="ll-media-series-link"
+                  @click="openSeriesParent('Series')"
+                >
+                  <VIcon icon="mdi-television-classic" size="15" class="ll-media-series-icon" />
+                  <span>{{ detailSeriesName }}</span>
+                </button>
+                <span v-else class="ll-media-series-text">
+                  <VIcon icon="mdi-television-classic" size="15" class="ll-media-series-icon" />
+                  <span>{{ detailSeriesName }}</span>
+                </span>
+                <template v-if="detailSeasonLabel">
+                  <VIcon icon="mdi-chevron-right" size="14" class="ll-media-series-sep" />
+                  <button
+                    v-if="currentItem.season_id"
+                    type="button"
+                    class="ll-media-series-link ll-media-series-link--season"
+                    @click="openSeriesParent('Season')"
+                  >
+                    {{ detailSeasonLabel }}
+                  </button>
+                  <span v-else class="ll-media-series-text ll-media-series-text--season">
+                    {{ detailSeasonLabel }}
+                  </span>
+                </template>
               </div>
 
               <div class="ll-media-title-row">
@@ -3345,6 +3413,71 @@ onBeforeUnmount(() => {
 
 .ll-meta-star {
   color: var(--mp-warning-fg);
+}
+
+.ll-media-series {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  max-inline-size: 100%;
+  margin-block-end: 0.25rem;
+  color: var(--mp-fg);
+  font-size: var(--mp-text-title);
+  font-weight: 600;
+  line-height: 1.4rem;
+}
+
+@media (width >= 1280px) {
+  .ll-media-series {
+    justify-content: flex-start;
+  }
+}
+
+.ll-media-series-link,
+.ll-media-series-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-inline-size: 100%;
+  color: var(--mp-fg);
+  opacity: 0.92;
+  overflow-wrap: anywhere;
+}
+
+.ll-media-series-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    color 0.16s ease,
+    opacity 0.16s ease;
+}
+
+.ll-media-series-link:hover,
+.ll-media-series-link:focus-visible {
+  color: var(--mp-primary-fg);
+  opacity: 1;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.ll-media-series-link--season,
+.ll-media-series-text--season {
+  opacity: 0.8;
+}
+
+.ll-media-series-icon {
+  flex: none;
+  opacity: 0.85;
+}
+
+.ll-media-series-sep {
+  flex: none;
+  opacity: 0.55;
 }
 
 .ll-media-title-row {
