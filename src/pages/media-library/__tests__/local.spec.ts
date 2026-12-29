@@ -1,0 +1,1089 @@
+import { fireEvent, screen, waitFor } from '@testing-library/vue'
+import { computed, defineComponent } from 'vue'
+import { useRoute } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { renderWithProviders } from '@tests/support/render'
+import {
+  formatEpisodeCode,
+  hasLocalLibrary,
+  LOCAL_SERVER,
+  localResource,
+  localSourceChoices,
+  refreshLocalLibraryVisibility,
+} from '@/utils/localLibrary'
+import { getNavMenus } from '@/router/i18n-menu'
+import Library from '@/pages/media-library/local.vue'
+import PlayerPage from '@/pages/media-library/play.vue'
+import Settings from '@/views/setting/LocalLibrarySettings.vue'
+
+const calls = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
+vi.mock('@/api', () => ({ default: calls }))
+
+describe('本地媒体库', () => {
+  beforeEach(() => {
+    // 组件测试环境不提供媒体元素的播放和释放能力，真实解码由浏览器验收。
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined)
+    vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+    vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    calls.get.mockReset()
+    calls.post.mockReset()
+    hasLocalLibrary.value = false
+  })
+
+  it('缺失季集不显示编号，保留特别篇季号与只有集号的内容', () => {
+    expect(formatEpisodeCode({ season_number: null, episode_number: null })).toBe('')
+    expect(formatEpisodeCode({ season_number: 0, episode_number: 2 })).toBe('S00E02')
+    expect(formatEpisodeCode({ season_number: null, episode_number: 120 })).toBe('E120')
+  })
+
+  it('版本选择区分同规格原画，兼容转码保留档位和字幕说明', () => {
+    const rows = [
+      { id: 'a', name: '原版', container: 'mp4' },
+      { id: 'b', name: '导演剪辑版', container: 'mp4' },
+      { id: 'a_auto', name: '自适应', container: 'hls' },
+      { id: 'b_burn', name: '烧录字幕 · 中文', container: 'hls' },
+    ]
+    expect(localSourceChoices(rows, row => row.container.toUpperCase()).map(({ title }) => title)).toEqual([
+      '原版 · MP4',
+      '导演剪辑版 · MP4',
+      '自适应',
+      '烧录字幕 · 中文',
+    ])
+  })
+
+  it('专辑按曲目下钻，继续播放在页内迷你播放组件中定位到该成员上次收听的歌曲', async () => {
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'music', name: '音乐' }]
+      if (url.endsWith('/detail'))
+        return { item_id: 'album', item_type: 'MusicAlbum', title: '样例专辑', subtitle: '测试艺人' }
+      if (url.endsWith('/stream-info'))
+        return {
+          content_url: `/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=${params?.itemid}`,
+          play_session_id: 'audio-ps-1',
+          media_source_id: 'orig',
+          duration_ms: 215000,
+        }
+      return {
+        items: [
+          { item_id: 'one', title: '第一首', item_type: 'Audio', played: true, duration_ms: 185000 },
+          {
+            item_id: 'two',
+            title: '第二首',
+            item_type: 'Audio',
+            episode_number: null,
+            season_number: null,
+            played_percentage: 23,
+            duration_ms: 215000,
+          },
+        ],
+        total_count: 2,
+        has_more: false,
+      }
+    })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const { router } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=music&item=album',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    expect(await screen.findByText('曲目列表')).toBeTruthy()
+    expect(await screen.findByText('测试艺人')).toBeTruthy()
+    expect(screen.queryByText(/Snull|Enull/u)).toBeNull()
+    await fireEvent.click(await screen.findByRole('button', { name: '继续播放' }))
+    await waitFor(() =>
+      expect(calls.get).toHaveBeenCalledWith('mediaserver/stream-info', {
+        params: { server: LOCAL_SERVER, itemid: 'two' },
+        feedback: 'silent',
+      }),
+    )
+    expect(open).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.path).toBe('/media-library/local')
+    open.mockRestore()
+  })
+
+  it('缺集时按同季实际排序定位单集，末页仅一集仍能向前翻页', async () => {
+    const offsets: number[] = []
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'tv', name: '剧集' }]
+      if (url.endsWith('/detail'))
+        return { item_id: 'ep80', title: '单集详情', item_type: 'Episode', season_id: 's1', episode_number: 80 }
+      if (!url.endsWith('/browse')) return {}
+      const offset = Number(params?.start_index ?? 0)
+      offsets.push(offset)
+      const items = Array.from({ length: 21 }, (_, index) => ({
+        item_id: 'ep' + (index + 60),
+        title: '同季第' + (index + 60) + '集',
+        item_type: 'Episode',
+        episode_number: index + 60,
+      }))
+      return { items: items.slice(offset, offset + 20), total_count: 21, has_more: offset === 0 }
+    })
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=tv&item=ep80',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    expect(await screen.findByText('同季第80集')).toBeTruthy()
+    expect(offsets).toEqual([60, 20])
+    await fireEvent.click(screen.getByRole('button', { name: '上一页' }))
+    expect(await screen.findByText('同季第60集')).toBeTruthy()
+    expect(offsets).toEqual([60, 20, 0])
+  })
+
+  it('剧集详情的集列表按每页 20 条分页加载并支持翻页，不一次拉全整季', async () => {
+    const browseOffsets: Array<{ parent_id?: string; start_index?: number; limit?: number }> = []
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'tv', name: '剧集' }]
+      if (url.endsWith('/detail')) {
+        return { item_id: 'show', title: '长篇剧集', item_type: 'Series', season_count: 1, episode_count: 45 }
+      }
+      if (url.endsWith('/browse')) {
+        browseOffsets.push({
+          parent_id: params?.parent_id as string | undefined,
+          start_index: params?.start_index as number | undefined,
+          limit: params?.limit as number | undefined,
+        })
+        if (params?.parent_id === 'show') {
+          return {
+            items: [{ item_id: 's1', title: '第 1 季', item_type: 'Season', season_number: 1, episode_count: 45 }],
+            total_count: 1,
+            has_more: false,
+          }
+        }
+        const offset = Number(params?.start_index ?? 0)
+        const epNum = offset + 1
+        return {
+          items: [
+            {
+              item_id: `ep-${epNum}`,
+              title: `第${epNum}集标题`,
+              item_type: 'Episode',
+              season_number: 1,
+              episode_number: epNum,
+            },
+          ],
+          total_count: 45,
+          has_more: offset + 20 < 45,
+          next_start_index: offset + 20,
+        }
+      }
+      return {}
+    })
+
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=tv&item=show',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByText('第1集标题')).toBeTruthy()
+    expect(browseOffsets.filter(req => req.parent_id === 's1')).toEqual([
+      { parent_id: 's1', start_index: 0, limit: 20 },
+    ])
+
+    await fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+    expect(await screen.findByText('第21集标题')).toBeTruthy()
+    expect(browseOffsets.filter(req => req.parent_id === 's1')).toEqual([
+      { parent_id: 's1', start_index: 0, limit: 20 },
+      { parent_id: 's1', start_index: 20, limit: 20 },
+    ])
+  })
+
+  it('按实例路径重建播放地址，不把登录信息带到外站或其它接口', () => {
+    const src = localResource('https://host.invalid/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=1')
+    expect(new URL(src).origin).toBe(location.origin)
+    expect(new URL(src).searchParams.get('itemid')).toBe('1')
+    expect(localResource('https://host.invalid/api/v1/system/env?server=MoviePilot+Local')).toBe('')
+    expect(localResource('/api/v1/mediaserver/stream?server=other')).toBe('')
+  })
+
+  it('未启用本地媒体库时不显示菜单，启用后菜单显示为媒体库并附带多标签结构', () => {
+    const t = ((key: string) => key) as never
+    hasLocalLibrary.value = false
+    expect(getNavMenus(t).some(item => item.to === '/media-library/local')).toBe(false)
+
+    hasLocalLibrary.value = true
+    const menu = getNavMenus(t).find(item => item.to === '/media-library/local')
+    expect(menu).toBeTruthy()
+    expect(menu?.title).toBe('navItems.mediaInfo')
+    expect(menu?.icon).toBe('mdi-play-box-multiple-outline')
+    expect(menu?.icon).not.toBe('mdi-movie-open-outline')
+    expect(menu?.tabs?.map(tab => tab.tab)).toEqual(['browse', 'playing', 'favorites'])
+  })
+
+  it('使用授权库的编号下钻剧集、分季与内嵌单集列表并保留分页条件', async () => {
+    calls.get.mockImplementation((url: string, { params }: { params: Record<string, string> }) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '家庭' }]
+      if (url.endsWith('/filters')) return { item_types: ['Movie', 'Series'], genres: ['科幻'], years: [2026] }
+      if (url.endsWith('/detail')) {
+        return { item_id: 'show', title: '星球', item_type: 'Series', year: 2026, season_count: 1 }
+      }
+      if (params.parent_id === 'show') {
+        return {
+          items: [{ item_id: 's1', title: '第一季', item_type: 'Season', season_number: 1 }],
+          next_start_index: 1,
+          has_more: false,
+        }
+      }
+      if (params.parent_id === 's1') {
+        return {
+          items: [{ item_id: 'ep1', title: '启程', item_type: 'Episode', season_number: 1, episode_number: 1 }],
+          next_start_index: 1,
+          has_more: false,
+        }
+      }
+      return {
+        items: [{ item_id: 'show', title: '星球', item_type: 'Series', year: 2026, unplayed_count: 3 }],
+        total_count: 1,
+        next_start_index: 1,
+        has_more: false,
+      }
+    })
+
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=movies',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    await fireEvent.click(await screen.findByText('星球'))
+    expect(await screen.findByText('第一季')).toBeTruthy()
+    expect(await screen.findByText('启程')).toBeTruthy()
+    expect(calls.get).toHaveBeenCalledWith('mediaserver/browse', {
+      params: expect.objectContaining({ server: LOCAL_SERVER, parent_id: 'show', library_id: 'movies' }),
+    })
+  })
+
+  it('电影详情展示播前视频/音轨/字幕规格并在新窗口打开独立播放器', async () => {
+    const replace = vi.fn()
+    const popup = { location: { replace }, opener: window } as unknown as Window
+    const openSpy = vi.spyOn(window, 'open').mockReturnValue(popup)
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'm1',
+          title: '星际穿越',
+          item_type: 'Movie',
+          season_number: null,
+          episode_number: null,
+          year: 2014,
+          rating: 9.3,
+          overview: '太空探索故事',
+          media_sources: [
+            {
+              id: 'src1',
+              name: '原画',
+              container: 'mkv',
+              size: 1024 * 1024 * 1024 * 8,
+              streams: [
+                { type: 'video', width: 3840, height: 2160, codec: 'hevc', video_range: 'HDR' },
+                { type: 'audio', language: 'eng', codec: 'dts', channels: 6, is_default: true },
+                { type: 'subtitle', display_title: '简体中文', is_external: true, is_default: true },
+              ],
+            },
+          ],
+        }
+      }
+      return { items: [], next_start_index: 0, has_more: false }
+    })
+
+    const { router } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=movies&item=m1',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    expect(await screen.findByRole('heading', { name: '星际穿越' })).toBeTruthy()
+    expect(screen.queryByText(/Snull|Enull/u)).toBeNull()
+    expect(await screen.findByText(/3840 × 2160 \(4K\) · HEVC · HDR/u)).toBeTruthy()
+    expect(await screen.findByText(/外挂 · 简体中文/u)).toBeTruthy()
+    expect(screen.getByRole('button', { name: '返回' })).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: '立即播放' }))
+    expect(openSpy).toHaveBeenCalledWith('about:blank', '_blank')
+    expect(popup.opener).toBeNull()
+    expect(replace).toHaveBeenCalledWith(
+      expect.stringContaining('/media-library/play?item=m1&source=src1&library=movies'),
+    )
+    expect(router.currentRoute.value.path).toBe('/media-library/local')
+    openSpy.mockReturnValue(null)
+    await fireEvent.click(screen.getByRole('button', { name: '立即播放' }))
+    await waitFor(() => expect(router.currentRoute.value.path).toBe('/media-library/play'))
+    expect(replace).toHaveBeenCalledOnce()
+    openSpy.mockRestore()
+  })
+
+  it('长季跨过第 100 集后仍可连播，换集停止消息沿用旧单集和原始播放会话', async () => {
+    const requests: number[] = []
+    calls.post.mockResolvedValue({ reported: true })
+    calls.get.mockImplementation((url: string, { params }) => {
+      if (url.endsWith('/detail'))
+        return {
+          item_id: params.itemid,
+          item_type: 'Episode',
+          title: params.itemid,
+          season_id: 's1',
+          media_sources: [{ id: 'original' }],
+        }
+      if (url.endsWith('/stream-info'))
+        return {
+          content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=' + params.itemid,
+          play_session_id: 'session-' + params.itemid,
+          media_source_id: 'original',
+          duration_ms: 60_000,
+          subtitles: [],
+        }
+      if (url.endsWith('/browse')) {
+        requests.push(params.start_index)
+        expect(params.library_id).toBe('shows')
+        const number = params.start_index === 0 ? 100 : 101
+        return {
+          items: [{ item_type: 'Episode', item_id: 'e' + number, title: '第' + number + '集', episode_number: number }],
+          has_more: number === 100,
+          next_start_index: number,
+          total_count: 101,
+        }
+      }
+      return {}
+    })
+    const { container, router } = await renderWithProviders(PlayerPage, {
+      initialRoute: '/media-library/play?item=e100&library=shows',
+    })
+    const next = await screen.findByRole('button', { name: '下一集' })
+    expect(requests).toEqual([0, 100])
+    const video = container.querySelector('video')!
+    await fireEvent.playing(video)
+    video.currentTime = 52
+    await fireEvent.timeUpdate(video)
+    expect(screen.getByRole('button', { name: '立即播放' })).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: '字幕' }))
+    expect(screen.queryByRole('button', { name: '立即播放' })).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: '字幕' }))
+    await fireEvent.click(screen.getByRole('button', { name: '快退 10 秒' }))
+    expect(screen.queryByText(/即将播放下一集/u)).toBeNull()
+    video.currentTime = 21
+    await fireEvent.click(next)
+    await waitFor(() => expect(router.currentRoute.value.query.item).toBe('e101'))
+    await waitFor(() =>
+      expect(calls.post).toHaveBeenCalledWith(
+        'mediaserver/progress',
+        expect.objectContaining({
+          item_id: 'e100',
+          play_session_id: 'session-e100',
+          position_ms: 21000,
+          state: 'stopped',
+        }),
+        expect.objectContaining({ skipNavigationCancellation: true, fetchOptions: { keepalive: true } }),
+      ),
+    )
+    expect(calls.post.mock.calls.filter(([, body]) => body.state === 'stopped')).toHaveLength(1)
+  })
+
+  it('首包超时可重试原版本，中途卡住后保留断点，避免过期计时器中断后续播放', async () => {
+    vi.useFakeTimers()
+    try {
+      calls.post.mockResolvedValue({ reported: true })
+      let attempts = 0
+      calls.get.mockImplementation((url: string, { params }) => {
+        if (url.endsWith('/detail'))
+          return { item_id: 'm', item_type: 'Movie', title: '样片', media_sources: [{ id: 'a' }, { id: 'b' }] }
+        expect(params.media_source_id).toBe('b')
+        return {
+          content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m',
+          media_source_id: 'b',
+          play_session_id: 'session-' + ++attempts,
+          resume_position_ms: 12_000,
+          duration_ms: 600_000,
+        }
+      })
+      const { container, unmount } = await renderWithProviders(PlayerPage, {
+        initialRoute: '/media-library/play?item=m&source=b',
+      })
+      const video = container.querySelector('video')!
+      await vi.advanceTimersByTimeAsync(29_000)
+      expect(video.src).toContain('/mediaserver/stream?')
+      await fireEvent.waiting(video)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(screen.getByText(/暂时无法读取视频/u)).toBeTruthy()
+      expect(video.hasAttribute('src')).toBe(false)
+      expect(calls.post).not.toHaveBeenCalled()
+
+      await fireEvent.click(screen.getByRole('button', { name: '重试' }))
+      await vi.advanceTimersByTimeAsync(0)
+      await fireEvent.loadedMetadata(video)
+      expect(video.currentTime).toBe(12)
+      await fireEvent.playing(video)
+      await vi.advanceTimersByTimeAsync(31_000)
+      expect(screen.queryByText(/暂时无法读取视频/u)).toBeNull()
+      video.currentTime = 85
+      await fireEvent.timeUpdate(video)
+      Object.defineProperty(video, 'paused', { configurable: true, value: false })
+      await fireEvent.waiting(video)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(calls.post).toHaveBeenCalledWith(
+        'mediaserver/progress',
+        expect.objectContaining({
+          play_session_id: 'session-2',
+          state: 'stopped',
+          position_ms: 85_000,
+        }),
+        expect.anything(),
+      )
+      video.currentTime = 0
+      await fireEvent.timeUpdate(video)
+      await fireEvent.click(screen.getByRole('button', { name: '重试' }))
+      await vi.advanceTimersByTimeAsync(0)
+      await fireEvent.loadedMetadata(video)
+      expect(video.currentTime).toBe(85)
+      expect(attempts).toBe(3)
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('浏览器暂存播放器时只暂停上报，返回后同一会话仍能保存新断点', async () => {
+    calls.post.mockResolvedValue({ reported: true })
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/detail')) return { item_id: 'm', item_type: 'Movie', title: '样片' }
+      return {
+        content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m',
+        media_source_id: 'orig',
+        play_session_id: 'cached',
+      }
+    })
+    const { container, unmount } = await renderWithProviders(PlayerPage, {
+      initialRoute: '/media-library/play?item=m',
+    })
+    const video = container.querySelector('video')!
+    await waitFor(() => expect(video.src).toContain('/mediaserver/stream?'))
+    await fireEvent.playing(video)
+    video.currentTime = 12
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+    await fireEvent.playing(video)
+    video.currentTime = 23
+    window.dispatchEvent(new PageTransitionEvent('pagehide'))
+    unmount()
+    expect(calls.post.mock.calls.map(([, body]) => [body.state, body.position_ms])).toEqual([
+      ['started', 0],
+      ['paused', 12000],
+      ['stopped', 23000],
+    ])
+  })
+
+  it('播完后重看会重新建立会话，关闭时按新会话保存位置', async () => {
+    let sessions = 0
+    calls.post.mockResolvedValue({ reported: true })
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/detail'))
+        return { item_id: 'm', item_type: 'Movie', title: '样片', media_sources: [{ id: 'orig' }] }
+      return {
+        content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m',
+        media_source_id: 'orig',
+        play_session_id: 'session-' + ++sessions,
+        duration_ms: 60_000,
+      }
+    })
+    const { container, unmount } = await renderWithProviders(PlayerPage, {
+      initialRoute: '/media-library/play?item=m',
+    })
+    const video = container.querySelector('video')!
+    await waitFor(() => expect(video.src).toContain('/mediaserver/stream?'))
+    await fireEvent.playing(video)
+    video.currentTime = 60
+    Object.defineProperty(video, 'ended', { configurable: true, value: true })
+    await fireEvent.ended(video)
+    await fireEvent.click(screen.getAllByRole('button', { name: 'Play' })[0])
+    await waitFor(() => expect(sessions).toBe(2))
+    video.currentTime = 0
+    await fireEvent.playing(video)
+    video.currentTime = 15
+    unmount()
+    expect(calls.post.mock.calls.filter(([, body]) => body.state === 'stopped').map(([, body]) => body)).toEqual([
+      expect.objectContaining({ play_session_id: 'session-1', position_ms: 60_000 }),
+      expect.objectContaining({ play_session_id: 'session-2', position_ms: 15_000 }),
+    ])
+  })
+
+  it('独立影院播放器加载详情、章节与播放信息面板', async () => {
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'm1',
+          title: '星际穿越',
+          item_type: 'Movie',
+          year: 2014,
+          media_sources: [
+            {
+              id: 'src1',
+              container: 'mp4',
+              size: 1024 * 1024 * 1024 * 4,
+              streams: [{ type: 'video', width: 1920, height: 1080, codec: 'h264', video_range: 'SDR' }],
+            },
+          ],
+        }
+      }
+      if (url.endsWith('/stream-info')) {
+        return {
+          content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m1',
+          play_session_id: 'ps1',
+          media_source_id: 'src1',
+          duration_ms: 600000,
+          subtitles: [],
+          chapters: [
+            { title: '序幕', start_ms: 0 },
+            { title: '启航', start_ms: 120000 },
+          ],
+        }
+      }
+      return { items: [], next_start_index: 0, has_more: false }
+    })
+
+    await renderWithProviders(PlayerPage, { initialRoute: '/media-library/play?item=m1' })
+    expect(await screen.findByText('星际穿越 (2014)')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: '播放信息' }))
+    expect(await screen.findByText('1920 × 1080')).toBeTruthy()
+  })
+
+  it('将离线和首次索引分别提示，其他已授权目录仍可浏览', async () => {
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library'))
+        return [
+          { id: 'movies', name: '电影', item_count: 1 },
+          { id: 'nas', name: '家庭 NAS', index_state: 'offline' },
+          { id: 'new', name: '新片', index_state: 'indexing' },
+        ]
+
+      return { items: [{ item_id: 'one', title: '正常影片', item_type: 'Movie' }], total_count: 1, has_more: false }
+    })
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+    expect(await screen.findByText(/暂时无法访问「家庭 NAS」/u)).toBeTruthy()
+    expect(await screen.findByText(/正在建立媒体库索引/u)).toBeTruthy()
+    expect(await screen.findByText('正常影片')).toBeTruthy()
+  })
+
+  it('关闭后保留目录并撤下菜单和刷新入口，旧客户端清单晚到也不会恢复菜单', async () => {
+    const row = { id: 'a', name: '家庭', root: '/volume/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    const snapshot = { enabled: true, folders: [row], revision: 'r1', members: {}, scan: { state: 'idle' } }
+    calls.get.mockResolvedValue(snapshot)
+    calls.post.mockResolvedValueOnce({ ...snapshot, enabled: false, revision: 'r2' }).mockResolvedValueOnce(snapshot)
+    const t = ((key: string) => key) as never
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    const input = await screen.findByLabelText('启用本地媒体库')
+    expect(getNavMenus(t).some(item => item.to === '/media-library/local')).toBe(true)
+    let resolve!: (rows: { name: string; type: string }[]) => void
+    const earlier = refreshLocalLibraryVisibility(() => new Promise(done => (resolve = done)))
+    await fireEvent.click(input)
+    await waitFor(() => expect(hasLocalLibrary.value).toBe(false))
+    resolve([{ name: LOCAL_SERVER, type: 'local' }])
+    await earlier
+    expect(calls.post).toHaveBeenCalledWith(
+      'mediaserver/local-libraries',
+      { revision: 'r1', action: 'set_enabled', enabled: false },
+      { feedback: 'silent' },
+    )
+    expect(getNavMenus(t).some(item => item.to === '/media-library/local')).toBe(false)
+    expect(screen.queryByRole('button', { name: '刷新「家庭」' })).toBeNull()
+    expect(screen.queryByText('刷新索引')).toBeNull()
+    expect(screen.getByText('家庭')).toBeTruthy()
+    await fireEvent.click(input)
+    await waitFor(() => expect(hasLocalLibrary.value).toBe(true))
+    expect(calls.post).toHaveBeenLastCalledWith(
+      'mediaserver/local-libraries',
+      { revision: 'r2', action: 'set_enabled', enabled: true },
+      { feedback: 'silent' },
+    )
+    expect(await screen.findByRole('button', { name: '刷新「家庭」' })).toBeTruthy()
+  })
+
+  it('空库开启仍然隐藏菜单，切换失败保留服务器已确认的状态', async () => {
+    const snapshot = { enabled: false, folders: [], revision: 'r1', members: {} }
+    calls.get.mockResolvedValue(snapshot)
+    calls.post
+      .mockResolvedValueOnce({ ...snapshot, enabled: true, revision: 'r2' })
+      .mockRejectedValueOnce(new Error('冲突'))
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    const input = (await screen.findByLabelText('启用本地媒体库')) as HTMLInputElement
+    await fireEvent.click(input)
+    await waitFor(() => expect(input.checked).toBe(true))
+    expect(hasLocalLibrary.value).toBe(false)
+    expect(screen.queryByText('刷新索引')).toBeNull()
+    await fireEvent.click(input)
+    expect(await screen.findByText('重新读取')).toBeTruthy()
+    expect(input.checked).toBe(true)
+    expect(hasLocalLibrary.value).toBe(false)
+  })
+
+  it('单库刷新只提交目录编号并在完成后显示实际变更数', async () => {
+    const row = { id: 'a', name: '家庭', root: '/volume/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    const snapshot = { folders: [row], revision: 'r1', members: {} }
+    calls.get.mockResolvedValue({ ...snapshot, scan: { state: 'idle' } })
+    calls.post.mockResolvedValue({ ...snapshot, scan: { state: 'complete', updated_at: 123, changed: 2, removed: 1 } })
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    await fireEvent.click(await screen.findByRole('button', { name: '刷新「家庭」' }))
+    expect(screen.queryByLabelText('启用本地媒体库')).toBeNull()
+    expect(calls.post).toHaveBeenCalledWith(
+      'mediaserver/local-libraries',
+      { id: 'a', revision: 'r1', action: 'refresh' },
+      { feedback: 'silent', timeout: 10000 },
+    )
+    expect(await screen.findByText(/更新 2 部，移除 1 部/u)).toBeTruthy()
+  })
+
+  it('刷新回执延迟时可以立即关闭弹窗，迟到的结果不会覆盖重新打开后看到的扫描进度', async () => {
+    const row = { id: 'a', name: '家庭', root: '/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    const snapshot = { folders: [row], revision: 'r1', members: {} }
+    calls.get
+      .mockResolvedValueOnce({ ...snapshot, scan: { state: 'idle' } })
+      .mockResolvedValue({ ...snapshot, scan: { state: 'running', progress: 42 } })
+    let finish!: (result: unknown) => void
+    calls.post.mockReturnValue(new Promise(resolve => (finish = resolve)))
+    await renderWithProviders(Settings)
+    const open = screen.getByRole('button', { name: '本地媒体库' })
+    await fireEvent.click(open)
+    await fireEvent.click(await screen.findByRole('button', { name: '刷新「家庭」' }))
+    expect(calls.post).toHaveBeenCalledTimes(1)
+    const dialog = screen.getByRole('dialog')
+    expect(dialog).toHaveClass('v-overlay--active')
+    await fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    await waitFor(() => expect(dialog).not.toHaveClass('v-overlay--active'))
+    await fireEvent.click(open)
+    expect(await screen.findByText('正在扫描 · 约 42%')).toBeTruthy()
+    finish({ ...snapshot, scan: { state: 'stopped' } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(screen.getByText('正在扫描 · 约 42%')).toBeTruthy()
+  })
+
+  it.each([
+    ['queued', '索引任务已排队，准备开始扫描…'],
+    ['running', '正在准备扫描'],
+  ])('索引处于 %s 且还没有估算值时仅展示状态', async (state, title) => {
+    const row = { id: 'a', name: '家庭', root: '/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    calls.get.mockResolvedValue({ folders: [row], revision: 'r1', members: {}, scan: { state, progress: 0 } })
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    expect(await screen.findByText(title)).toBeTruthy()
+    expect(screen.queryByText(/0%/u)).toBeNull()
+  })
+
+  it('本地媒体库管理界面实时展示索引进度、当前阶段文案、分库索引中标识并支持停止索引', async () => {
+    const row = { id: 'a', name: '家庭', root: '/volume/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    const runningSnapshot = {
+      folders: [row],
+      revision: 'r1',
+      members: {},
+      scan: {
+        state: 'running',
+        library_id: 'a',
+        progress: 45,
+        updated_at: 123,
+        changed: 0,
+        removed: 0,
+        message: '分库 1/1 · 已检查 9607 个目录',
+      },
+    }
+    calls.get.mockResolvedValue(runningSnapshot)
+    calls.post.mockResolvedValue({
+      ...runningSnapshot,
+      scan: {
+        state: 'stopped',
+        library_id: 'a',
+        progress: 45,
+        updated_at: 124,
+        changed: 0,
+        removed: 0,
+        message: '已停止媒体库索引',
+      },
+    })
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    expect(await screen.findByText('正在扫描 · 约 45%')).toBeTruthy()
+    expect(screen.getAllByText(/45%/u)).toHaveLength(1)
+    expect(await screen.findByText('分库 1/1 · 已检查 9607 个目录')).toBeTruthy()
+    expect(await screen.findByText('索引中')).toBeTruthy()
+    await fireEvent.click(screen.getByRole('button', { name: '停止索引' }))
+    expect(calls.post).toHaveBeenCalledWith(
+      'mediaserver/local-libraries',
+      { id: '', revision: 'r1', action: 'stop' },
+      { feedback: 'silent', timeout: 10000 },
+    )
+    expect(await screen.findByText('媒体库索引已停止')).toBeTruthy()
+  })
+
+  it('小屏分库列表、新增和编辑共用全屏弹窗，保存有图标且调整到桌面宽度保留草稿', async () => {
+    const previousWidth = window.innerWidth
+    const row = { id: 'a', name: '家庭', root: '/movies', users: [], allowed_ratings: {}, merge_group: '' }
+    calls.get.mockResolvedValue({ folders: [row], revision: 'r1', members: {} })
+    try {
+      window.innerWidth = 390
+      window.dispatchEvent(new Event('resize'))
+      await renderWithProviders(Settings)
+      await fireEvent.click(screen.getByText('本地媒体库'))
+      const add = await screen.findByRole('button', { name: '添加媒体库' })
+      const dialog = add.closest('.v-dialog')
+      expect(dialog).toHaveClass('v-dialog--fullscreen', 'v-dialog--scrollable')
+      await fireEvent.click(add)
+      const save = await screen.findByRole('button', { name: '保存' })
+      expect(save.querySelector('.v-btn__prepend .v-icon')).not.toBeNull()
+      expect(save.closest('.v-dialog')).toHaveClass('v-dialog--fullscreen')
+      await fireEvent.click(screen.getByRole('button', { name: '取消' }))
+      await fireEvent.click(await screen.findByText('家庭'))
+      expect(screen.getByDisplayValue('/movies').closest('.v-dialog')).toHaveClass('v-dialog--fullscreen')
+      window.innerWidth = 1280
+      window.dispatchEvent(new Event('resize'))
+      await waitFor(() => expect(dialog).not.toHaveClass('v-dialog--fullscreen'))
+      expect(screen.getByDisplayValue('/movies')).toBeTruthy()
+    } finally {
+      window.innerWidth = previousWidth
+      window.dispatchEvent(new Event('resize'))
+    }
+  })
+
+  it('使用存储实例编号编辑远端分库，不把提供方配置或本地转码选项写回', async () => {
+    const row = {
+      id: 'a',
+      name: '家庭',
+      root: '/Movies',
+      storage: 'smb-2',
+      users: [2],
+      allowed_ratings: { '2': ['G'] },
+      merge_group: 'home',
+      convert: false,
+    }
+    const snapshot = {
+      folders: [{ ...row, storage_type: 'smb' }],
+      revision: 'r1',
+      members: { '2': 'Sam' },
+      storages: { 'smb-2': '家庭 NAS', 'u115-1': '网盘' },
+    }
+    calls.get.mockResolvedValue(snapshot)
+    calls.post.mockResolvedValue({ ...snapshot, revision: 'r2' })
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    await fireEvent.click(await screen.findByText('家庭 NAS · /Movies'))
+    expect(await screen.findByText('家庭 NAS')).toBeTruthy()
+    expect(screen.queryByText('允许按需转码')).toBeNull()
+    await fireEvent.click(await screen.findByText('保存'))
+    await waitFor(() =>
+      expect(calls.post).toHaveBeenCalledWith(
+        'mediaserver/local-libraries',
+        { ...row, revision: 'r1', action: 'save' },
+        { feedback: 'silent' },
+      ),
+    )
+  })
+
+  it('编辑后只保存当前库并保留原修订号、合并组和空白名单', async () => {
+    const row = {
+      id: 'a',
+      name: '家庭',
+      root: '/volume/movies',
+      users: [2],
+      allowed_ratings: { '2': [] },
+      merge_group: 'home',
+      convert: true,
+    }
+    const snapshot = { folders: [row], revision: 'r1', members: { '2': 'Sam' } }
+    calls.get.mockResolvedValue(snapshot)
+    calls.post.mockResolvedValue({ ...snapshot, revision: 'r2' })
+    await renderWithProviders(Settings)
+    await fireEvent.click(screen.getByText('本地媒体库'))
+    await fireEvent.click(await screen.findByText('家庭'))
+    await fireEvent.click(await screen.findByText('保存'))
+    await waitFor(() =>
+      expect(calls.post).toHaveBeenCalledWith(
+        'mediaserver/local-libraries',
+        { ...row, revision: 'r1', action: 'save' },
+        { feedback: 'silent' },
+      ),
+    )
+  })
+
+  it('进入项目详情时隐藏顶部标签页和面包屑导航，仅展示沉浸式背景并依赖系统返回', async () => {
+    const registerDynamicHeaderTab = vi.fn()
+    const unregisterDynamicHeaderTab = vi.fn()
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'm1',
+          title: '哈利·波特',
+          item_type: 'Movie',
+          year: 2026,
+          tagline: '霍格沃茨的新纪元已然开启。',
+          overview: '少年哈利·波特进入霍格沃茨魔法学校。',
+          backdrop: '/api/v1/mediaserver/chapter-image?server=MoviePilot+Local&itemid=m1&type=backdrop',
+          poster: '/api/v1/mediaserver/chapter-image?server=MoviePilot+Local&itemid=m1&type=poster',
+          genres: ['Sci-Fi & Fantasy', '动作冒险'],
+          media_sources: [{ id: 'src1', container: 'mkv', streams: [] }],
+        }
+      }
+      return { items: [], next_start_index: 0, has_more: false }
+    })
+
+    const { container } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=movies&item=m1',
+      global: {
+        provide: {
+          registerDynamicHeaderTab,
+          unregisterDynamicHeaderTab,
+        },
+        stubs: { VScrollToTopBtn: true },
+      },
+    })
+
+    expect(await screen.findByRole('heading', { name: '哈利·波特' })).toBeTruthy()
+    expect(screen.queryByRole('navigation', { name: 'Breadcrumb' })).toBeNull()
+    expect(container.querySelector('.vue-media-back-image')).not.toBeNull()
+    expect(container.querySelector('.vue-media-back-overlay')).not.toBeNull()
+    expect(registerDynamicHeaderTab).toHaveBeenCalled()
+    expect(registerDynamicHeaderTab.mock.calls.at(-1)?.[0]?.items).toEqual([])
+  })
+
+  it('电影标记已看和未看只提交状态字段，收藏仍提交条目快照', async () => {
+    const item = { item_id: 'm1', item_type: 'Movie', title: '测试电影', season_number: null, episode_number: null }
+    let played = false
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/detail')) return { ...item, played }
+    })
+    calls.post.mockImplementation((url: string, body: { played: boolean }) => {
+      if (url.endsWith('/played')) played = body.played
+      return true
+    })
+    await renderWithProviders(Library, { initialRoute: '/media-library/local?library=movies&item=m1' })
+    await fireEvent.click(await screen.findByRole('button', { name: '标为已看' }))
+    const target = { server: LOCAL_SERVER, item_id: item.item_id }
+    expect(calls.post).toHaveBeenLastCalledWith('mediaserver/played', { ...target, played: true })
+    await fireEvent.click(await screen.findByRole('button', { name: '标为未看' }))
+    expect(calls.post).toHaveBeenLastCalledWith('mediaserver/played', { ...target, played: false })
+    await screen.findByRole('button', { name: '标为已看' })
+    await fireEvent.click(await screen.findByRole('button', { name: '收藏' }))
+    expect(calls.post).toHaveBeenLastCalledWith('mediaserver/favorite', {
+      ...target,
+      favorite: true,
+      item_type: item.item_type,
+      server_type: 'local',
+      title: item.title,
+    })
+    expect(await screen.findByRole('button', { name: '取消收藏' })).toBeTruthy()
+  })
+
+  it('无流探测信息的 SMB 电影详情不重复显示封装与体积，不渲染游离进度条或 0% 续播', async () => {
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/library')) return [{ id: 'smb-movies', name: 'SMB 电影' }]
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'smb-m1',
+          title: '复仇者联盟3：无限战争',
+          item_type: 'Movie',
+          year: 2018,
+          duration_ms: 149 * 60 * 1000,
+          played: false,
+          played_percentage: 0.02,
+          studios: ['Marvel Studios'],
+          media_sources: [
+            {
+              id: 'src-smb',
+              name: '复仇者联盟3：无限战争 (2018) - 1080p',
+              container: 'mkv',
+              size: Math.round(8.3 * 1024 * 1024 * 1024),
+              streams: [],
+            },
+          ],
+        }
+      }
+      return { items: [], next_start_index: 0, has_more: false }
+    })
+
+    const { container } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=smb-movies&item=smb-m1',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByRole('heading', { name: '复仇者联盟3：无限战争' })).toBeTruthy()
+    expect(container.querySelector('.ll-media-progress')).toBeNull()
+    expect(screen.getByRole('button', { name: '立即播放' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '继续播放' })).toBeNull()
+    expect(screen.queryByText('0%')).toBeNull()
+    expect(screen.getByText('未看')).toBeTruthy()
+    expect(screen.getAllByText('MKV')).toHaveLength(1)
+    expect(screen.getAllByText('8.3 GB')).toHaveLength(1)
+    expect(screen.getAllByText('149 分钟')).toHaveLength(1)
+  })
+
+  it('剧集横向滚动列表移除独立分页栏，仅滚动到左右顶点且存在对应页时浮动显示翻页箭头', async () => {
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'tv', name: '剧集' }]
+      if (url.endsWith('/detail')) {
+        return { item_id: 'show', title: '长篇剧集', item_type: 'Series', season_count: 1, episode_count: 45 }
+      }
+      if (url.endsWith('/browse')) {
+        if (params?.parent_id === 'show') {
+          return {
+            items: [{ item_id: 's1', title: '第 1 季', item_type: 'Season', season_number: 1, episode_count: 45 }],
+            total_count: 1,
+            has_more: false,
+          }
+        }
+        const offset = Number(params?.start_index ?? 0)
+        const epNum = offset + 1
+        return {
+          items: [
+            {
+              item_id: `ep-${epNum}`,
+              title: `第${epNum}集标题`,
+              item_type: 'Episode',
+              season_number: 1,
+              episode_number: epNum,
+            },
+          ],
+          total_count: 45,
+          has_more: offset + 20 < 45,
+          next_start_index: offset + 20,
+        }
+      }
+      return {}
+    })
+
+    const { container } = await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=tv&item=show',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByText('第1集标题')).toBeTruthy()
+    expect(container.querySelector('.ll-pager')).toBeNull()
+
+    const strip = container.querySelector('.ll-episode-strip') as HTMLElement
+    Object.defineProperty(strip, 'scrollWidth', { configurable: true, value: 2000 })
+    Object.defineProperty(strip, 'clientWidth', { configurable: true, value: 400 })
+    strip.scrollLeft = 0
+    await fireEvent.scroll(strip)
+    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+
+    strip.scrollLeft = 800
+    await fireEvent.scroll(strip)
+    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+
+    strip.scrollLeft = 1600
+    await fireEvent.scroll(strip)
+    const nextBtn = await screen.findByRole('button', { name: '下一页' })
+    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
+
+    await fireEvent.click(nextBtn)
+    expect(await screen.findByText('第21集标题')).toBeTruthy()
+    const nextStrip = container.querySelector('.ll-episode-strip') as HTMLElement
+    Object.defineProperty(nextStrip, 'scrollWidth', { configurable: true, value: 2000 })
+    Object.defineProperty(nextStrip, 'clientWidth', { configurable: true, value: 400 })
+    nextStrip.scrollLeft = 0
+    await fireEvent.scroll(nextStrip)
+    expect(await screen.findByRole('button', { name: '上一页' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+  })
+
+  it('独立影院播放器配置 preload=metadata 并在赋值直链后显式触发 load', async () => {
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+    calls.get.mockImplementation((url: string) => {
+      if (url.endsWith('/detail')) {
+        return {
+          item_id: 'm-smb',
+          item_type: 'Movie',
+          title: 'SMB 影片',
+          media_sources: [{ id: 'src1', container: 'mp4' }],
+        }
+      }
+      return {
+        content_url: '/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=m-smb',
+        play_session_id: 'ps-smb',
+        media_source_id: 'src1',
+        duration_ms: 120_000,
+      }
+    })
+
+    const { container } = await renderWithProviders(PlayerPage, {
+      initialRoute: '/media-library/play?item=m-smb',
+    })
+
+    const video = container.querySelector('video')!
+    expect(video.getAttribute('preload')).toBe('metadata')
+    await waitFor(() => expect(video.src).toContain('/mediaserver/stream?'))
+    expect(loadSpy).toHaveBeenCalled()
+  })
+
+  it('媒体库浏览页启用 KeepAlive 后往返详情页保留列表且不重复拉取', async () => {
+    let browseCalls = 0
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url.endsWith('/library')) return [{ id: 'movies', name: '电影' }]
+      if (url.endsWith('/filters')) return { genres: ['科幻'], years: [2024], item_types: ['Movie'] }
+      if (url.endsWith('/detail')) {
+        return { item_id: String(params?.itemid || 'm1'), item_type: 'Movie', title: '缓存验证影片' }
+      }
+      if (url.endsWith('/browse')) {
+        browseCalls++
+        return {
+          items: [{ item_id: 'm1', item_type: 'Movie', title: '缓存验证影片', production_year: 2024 }],
+          total_count: 1,
+          has_more: false,
+          next_start_index: 1,
+        }
+      }
+      return {}
+    })
+
+    const KeepAliveHost = defineComponent({
+      setup() {
+        const route = useRoute()
+        const isKeepAliveRoute = computed(() => {
+          const { keepAlive } = route.meta
+          return typeof keepAlive === 'function' ? Boolean(keepAlive(route)) : Boolean(keepAlive)
+        })
+        return { route, isKeepAliveRoute }
+      },
+      template: `
+        <router-view v-slot="{ Component }">
+          <keep-alive :max="24">
+            <component :is="Component" v-if="isKeepAliveRoute" :key="route.path" />
+          </keep-alive>
+          <component :is="Component" v-if="!isKeepAliveRoute" :key="route.fullPath" />
+        </router-view>
+      `,
+    })
+
+    const { router } = await renderWithProviders(KeepAliveHost, {
+      initialRoute: '/media-library/local',
+      routes: [
+        {
+          path: '/media-library/local',
+          component: Library,
+          meta: { keepAlive: to => !to.query.item },
+        },
+        {
+          path: '/discover',
+          component: { template: '<div>探索占位</div>' },
+        },
+      ],
+      global: { stubs: { VScrollToTopBtn: { template: '<div data-testid="scroll-top-btn" />' } } },
+    })
+
+    expect(await screen.findByText('缓存验证影片')).toBeTruthy()
+    expect(browseCalls).toBe(1)
+    expect(document.body.querySelectorAll('[data-testid="scroll-top-btn"]')).toHaveLength(1)
+
+    await router.push('/media-library/local?item=m1')
+    expect(await screen.findByRole('button', { name: '立即播放' })).toBeTruthy()
+    expect(browseCalls).toBe(1)
+    expect(document.body.querySelectorAll('[data-testid="scroll-top-btn"]')).toHaveLength(1)
+
+    await router.push('/discover')
+    expect(await screen.findByText('探索占位')).toBeTruthy()
+    expect(document.body.querySelectorAll('[data-testid="scroll-top-btn"]')).toHaveLength(0)
+
+    await router.push('/media-library/local')
+    expect(await screen.findByText('缓存验证影片')).toBeTruthy()
+    expect(browseCalls).toBe(1)
+    expect(document.body.querySelectorAll('[data-testid="scroll-top-btn"]')).toHaveLength(1)
+  })
+})

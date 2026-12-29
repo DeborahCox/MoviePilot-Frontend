@@ -1,3 +1,4 @@
+import { hasLocalLibrary } from '@/utils/localLibrary'
 import type { NavMenu, NavMenuTabItem } from '@/@layouts/types'
 import type { Composer } from 'vue-i18n'
 import { PERMISSION_FEATURE } from '@/utils/permission'
@@ -73,6 +74,19 @@ export function getNavMenus(t: Composer['t']): NavMenu[] {
             tabs: getDiscoverTabs(),
           } as NavMenu,
         ]),
+    ...(hasLocalLibrary.value
+      ? [
+          {
+            title: t('navItems.mediaInfo'),
+            icon: 'mdi-play-box-multiple-outline',
+            iconColor: 'primary',
+            to: '/media-library/local',
+            header: t('menu.discovery'),
+            admin: false,
+            tabs: getLocalLibraryTabs(t),
+          } as NavMenu,
+        ]
+      : []),
     {
       title: t('navItems.movie'),
       full_title: t('navItems.movieSubscribe'),
@@ -267,6 +281,27 @@ export function getSettingTabs(t: Composer['t']): NavMenuTabItem[] {
       icon: 'mdi-message-processing-outline',
       tab: 'messaging',
       description: t('settingTabs.messaging.description'),
+    },
+  ]
+}
+
+/** 返回媒体库页的业务标签。 */
+export function getLocalLibraryTabs(t: Composer['t']): NavMenuTabItem[] {
+  return [
+    {
+      title: t('localLibrary.browse'),
+      icon: 'mdi-play-box-multiple-outline',
+      tab: 'browse',
+    },
+    {
+      title: t('localLibrary.playing'),
+      icon: 'mdi-play-circle-outline',
+      tab: 'playing',
+    },
+    {
+      title: t('localLibrary.favorites'),
+      icon: 'mdi-heart-outline',
+      tab: 'favorites',
     },
   ]
 }

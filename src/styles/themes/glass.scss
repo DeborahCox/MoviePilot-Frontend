@@ -103,15 +103,15 @@ html[data-theme='plain'] {
       backdrop-filter: blur(20px) saturate(160%) !important;
       background: linear-gradient(
         to bottom,
-        rgba(var(--v-theme-background), 0.84) 0%,
-        rgba(var(--v-theme-background), 0.62) 68%,
+        rgba(var(--v-theme-background), 0.92) 0%,
+        rgba(var(--v-theme-background), 0.82) 78%,
         rgba(var(--v-theme-background), 0) 100%
       );
       content: '';
       inset-block: 0 -1.25rem;
       inset-inline: 0;
-      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
-      mask-image: linear-gradient(to bottom, #000 0%, #000 68%, transparent 100%);
+      -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 78%, transparent 100%);
+      mask-image: linear-gradient(to bottom, #000 0%, #000 78%, transparent 100%);
       pointer-events: none;
     }
   }
@@ -555,35 +555,35 @@ html[data-theme='glass'] {
   &[data-theme-radius='none'] {
     --app-theme-surface-radius: 8px;
     --app-field-radius: 8px;
-    --app-control-radius: 8px;
+    --app-control-radius: 6px;
     --app-overlay-radius: 10px;
   }
 
   &[data-theme-radius='small'] {
     --app-theme-surface-radius: 12px;
     --app-field-radius: 12px;
-    --app-control-radius: 10px;
+    --app-control-radius: 8px;
     --app-overlay-radius: 14px;
   }
 
   &[data-theme-radius='default'] {
     --app-theme-surface-radius: 20px;
     --app-field-radius: 16px;
-    --app-control-radius: 14px;
+    --app-control-radius: 10px;
     --app-overlay-radius: 22px;
   }
 
   &[data-theme-radius='large'] {
     --app-theme-surface-radius: 24px;
     --app-field-radius: 20px;
-    --app-control-radius: 16px;
+    --app-control-radius: 12px;
     --app-overlay-radius: 26px;
   }
 
   &[data-theme-radius='extra'] {
     --app-theme-surface-radius: 28px;
     --app-field-radius: 24px;
-    --app-control-radius: 18px;
+    --app-control-radius: 14px;
     --app-overlay-radius: 30px;
   }
 

@@ -25,7 +25,9 @@ const router = createRouter({
   history: createWebHashHistory(import.meta.env.BASE_URL),
   scrollBehavior(to, from, savedPosition) {
     // 如果页面有缓存那么恢复其位置, 否则始终滚动到顶部
-    if (to.meta.keepAlive && savedPosition) return savedPosition
+    const keepAlive =
+      typeof to.meta.keepAlive === 'function' ? Boolean(to.meta.keepAlive(to)) : Boolean(to.meta.keepAlive)
+    if (keepAlive && savedPosition) return savedPosition
     return { top: 0 }
   },
   routes: [
@@ -48,6 +50,14 @@ const router = createRouter({
           meta: { requiresAuth: true },
           // 独立搜索仅由协商了该能力的原生宿主呈现，网页保留原搜索弹窗。
           beforeEnter: () => window.MoviePilotNative?.searchPageVersion === 1 || '/apps',
+        },
+        {
+          path: '/media-library/local',
+          component: () => import('../pages/media-library/local.vue'),
+          meta: {
+            keepAlive: (to: RouteLocationNormalized) => !to.query.item,
+            requiresAuth: true,
+          },
         },
         {
           path: '/media-library/search',
@@ -354,6 +364,13 @@ const router = createRouter({
           meta: {
             requiresAuth: true,
             permission: 'admin',
+          },
+        },
+        {
+          path: '/media-library/play',
+          component: () => import('../pages/media-library/play.vue'),
+          meta: {
+            requiresAuth: true,
           },
         },
         {

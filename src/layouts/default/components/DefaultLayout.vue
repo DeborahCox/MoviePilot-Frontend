@@ -1,4 +1,7 @@
 <script lang="ts" setup>
+import { hasLocalLibrary, refreshLocalLibraryVisibility, setLocalLibraryVisible } from '@/utils/localLibrary'
+import { listMediaServerClients } from '@/api/mediaServer'
+
 import VerticalNavSectionTitle from '@/@layouts/components/VerticalNavSectionTitle.vue'
 import VerticalNavLayout from '@layouts/components/VerticalNavLayout.vue'
 import VerticalNavLink from '@layouts/components/VerticalNavLink.vue'
@@ -540,7 +543,7 @@ function rebuildSidebarMenus() {
 }
 
 let sidebarMenusMounted = false
-watch([() => pluginSidebarNavStore.items, userPermissions], () => {
+watch([hasLocalLibrary, () => pluginSidebarNavStore.items, userPermissions], () => {
   if (sidebarMenusMounted) rebuildSidebarMenus()
 })
 
@@ -571,6 +574,26 @@ watch(
   superUser => {
     if (superUser) pluginRuntimeStore.start()
     else pluginRuntimeStore.stop()
+  },
+  { immediate: true },
+)
+
+// 会话退出时清空入口，旧实例的晚到响应不能向新账号展示库。
+watch(
+  () => userStore.userID,
+  (id, _old, onCleanup) => {
+    setLocalLibraryVisible(false)
+    if (typeof id !== 'number' || id < 0) return
+    /** 从其他设备或标签页修改总开关后，回到当前标签时重新核对服务。 */
+    function refreshVisibility() {
+      if (!document.hidden) void refreshLocalLibraryVisibility(listMediaServerClients).catch(() => {})
+    }
+    document.addEventListener('visibilitychange', refreshVisibility)
+    onCleanup(() => {
+      document.removeEventListener('visibilitychange', refreshVisibility)
+      setLocalLibraryVisible(false)
+    })
+    refreshVisibility()
   },
   { immediate: true },
 )
