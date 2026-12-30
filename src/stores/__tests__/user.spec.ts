@@ -59,7 +59,7 @@ describe('user store', () => {
       permissions: {
         ...DEFAULT_PERMISSIONS,
         discovery: false,
-        features: { 'discovery.recommend': false },
+        features: { ...DEFAULT_PERMISSIONS.features, 'discovery.recommend': false },
       },
       superUser: false,
       userID: 7,
@@ -90,7 +90,7 @@ describe('user store', () => {
     })
 
     setActivePinia(createPinia())
-    expect(useUserStore().permissions.features).toEqual({})
+    expect(useUserStore().permissions.features).toEqual(DEFAULT_PERMISSIONS.features)
   })
 
   it('hydrates missing local user snapshot from user/current once and skips when already loaded', async () => {

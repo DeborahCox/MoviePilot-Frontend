@@ -1,5 +1,6 @@
 import LoginPage from '@/pages/login.vue'
 import { useAuthStore, useUserStore } from '@/stores'
+import { DEFAULT_PERMISSIONS } from '@/utils/permission'
 import { renderWithProviders } from '@tests/support/render'
 import { fireEvent, screen, waitFor } from '@testing-library/vue'
 import { defineComponent, h, nextTick } from 'vue'
@@ -284,7 +285,7 @@ describe('login page orchestration', () => {
     expect(authStore.token).toBe('synthetic-token')
     expect(authStore.originalPath).toBeNull()
     expect(useUserStore().userName).toBe('alice')
-    expect(useUserStore().permissions.features).toEqual({ 'discovery.recommend': true })
+    expect(useUserStore().permissions.features).toEqual(DEFAULT_PERMISSIONS.features)
     const formData = mocks.pluginApi.post.mock.calls[0][1] as FormData
     expect(formData.get('username')).toBe('alice')
     expect(formData.get('password')).toBe('secret')

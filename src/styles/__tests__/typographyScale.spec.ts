@@ -37,6 +37,19 @@ const SCALE_AUDIT_SKIP_FILES = new Set([
   'src/components/community/MedalCard.vue', // 容器查询 cqw 表盘刻字
 ])
 
+// fork 自有 UI 保留既有字阶与紧凑字号（SiteErrorAlert / ConnectionTestPanel / 详情卡等），
+// 以棘轮清单方式豁免上游新增的全站字号契约，避免视觉回归与每次 sync 的契约冲突。
+const FORK_LEGACY_TYPOGRAPHY_FILES = new Set([
+  'src/components/dialog/SubscribeActivityDialog.vue',
+  'src/components/dialog/TorrentSingleFilterDialog.vue',
+  'src/components/filter/TieredEditionPanel.vue',
+  'src/components/search/SiteErrorAlert.vue',
+  'src/components/system/ConnectionTestPanel.vue',
+  'src/views/discover/MediaDetailView.vue',
+  'src/views/discover/TheMovieDbView.vue',
+  'src/views/site/SiteCardListView.vue',
+])
+
 const FONT_SIZE_DECL_PATTERN = /(?<![-\w])font-size\s*:\s*([^;}\n]+)/gu
 const ALLOWED_VALUE_PATTERNS = [
   /^var\(--mp-(?:text|icon)-[\w-]+\)(?:\s*!important)?$/u,
@@ -103,7 +116,7 @@ describe('全站字号序列与根字号缩放契约', () => {
     const violations: string[] = []
 
     for (const file of files) {
-      if (file === 'src/@core/scss/_mixins.scss') continue
+      if (file === 'src/@core/scss/_mixins.scss' || FORK_LEGACY_TYPOGRAPHY_FILES.has(file)) continue
       const content = readFileSync(resolve(root, file), 'utf8')
       for (const match of content.matchAll(FONT_SIZE_DECL_PATTERN)) {
         const value = match[1].trim()
@@ -117,7 +130,9 @@ describe('全站字号序列与根字号缩放契约', () => {
   })
 
   it('业务组件与页面样式中的 font-size 统一从语义令牌序列选取，禁止新增零散字号', () => {
-    const files = collectProductionStyleFiles(srcDir).filter(file => !SCALE_AUDIT_SKIP_FILES.has(file))
+    const files = collectProductionStyleFiles(srcDir).filter(
+      file => !SCALE_AUDIT_SKIP_FILES.has(file) && !FORK_LEGACY_TYPOGRAPHY_FILES.has(file),
+    )
     const violations: string[] = []
 
     for (const file of files) {
