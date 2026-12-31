@@ -707,7 +707,10 @@ describe('resource page search flow', () => {
     first.message({ type: 'done', ...result })
     first.fail()
 
-    expect(await screen.findByText(`1PTBA: ${error}；Other Site: timeout`)).toBeInTheDocument()
+    // fork 使用结构化 SiteErrorAlert：按来源分别计数（3 个关键词来源 + 1 个其他站点），
+    // 摘要行展示失败总数与可立即重试数，详情在展开列表中按来源展示。
+    expect(await screen.findByRole('region', { name: '4 个站点搜索失败' })).toBeInTheDocument()
+    expect(screen.getByText(/1 个可立即重试/)).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '继续加载' })[0]).toBeEnabled()
   })
 

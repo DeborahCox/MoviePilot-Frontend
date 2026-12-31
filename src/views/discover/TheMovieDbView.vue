@@ -16,9 +16,19 @@ const filterParams = reactive({
   with_keywords: '',
   with_watch_providers: '',
   vote_average: 0,
-  vote_count: 10,
+  release_year: '',
   release_date: '',
 })
+
+/** 空串进 query 会触发后端 422；只在传出时兜底，保留输入框可清空重输。 */
+const listParams = computed(() => ({
+  ...filterParams,
+  vote_average: Number(filterParams.vote_average) || 0,
+}))
+
+function normalizeRating() {
+  if (String(filterParams.vote_average).trim() === '') filterParams.vote_average = 0
+}
 
 // TMDB 电影排序字典
 const tmdbSortDict: Record<string, string> = {
@@ -100,6 +110,23 @@ const tmdbLanguageDict = {
   'th': t('tmdb.languageType.th'),
 }
 
+// 年代字典：键即传给后端的离散 code
+const tmdbYearDict: Record<string, string> = {
+  '2020s': t('tmdb.yearType.2020s'),
+  '2010s': t('tmdb.yearType.2010s'),
+  '2000s': t('tmdb.yearType.2000s'),
+  '1990s': t('tmdb.yearType.1990s'),
+  '1980s': t('tmdb.yearType.1980s'),
+  '1970s': t('tmdb.yearType.1970s'),
+  '1960s': t('tmdb.yearType.1960s'),
+}
+
+// 往年代字典中追加当前年份及往前5年的字典
+const currentYear = new Date().getFullYear()
+for (let i = 0; i < 6; i++) {
+  tmdbYearDict[`${currentYear - i}`] = `${currentYear - i}`
+}
+
 // 当前Key
 const currentKey = ref(0)
 
@@ -141,7 +168,7 @@ const secondaryFilterCount = computed(() => {
   if (filterParams.with_genres) count += 1
   if (filterParams.with_original_language) count += 1
   if (filterParams.vote_average > 0) count += 1
-  if (Number(filterParams.vote_count) !== 10) count += 1
+  if (filterParams.release_year) count += 1
   return count
 })
 </script>
@@ -183,6 +210,21 @@ const secondaryFilterCount = computed(() => {
       </VChipGroup>
     </div>
     <div class="app-filter-row">
+      <VLabel class="app-filter-label">{{ t('tmdb.year') }}</VLabel>
+      <VChipGroup v-model="filterParams.release_year" class="app-filter-chips">
+        <VChip
+          :color="filterParams.release_year == key ? 'primary' : ''"
+          filter
+          tile
+          :value="key"
+          v-for="(value, key) in tmdbYearDict"
+          :key="key"
+        >
+          {{ value }}
+        </VChip>
+      </VChipGroup>
+    </div>
+    <div class="app-filter-row">
       <VLabel class="app-filter-label">{{ t('tmdb.rating') }}</VLabel>
       <div class="app-filter-range-capsule">
         <span class="app-filter-range-readout num" :class="{ 'is-active': filterParams.vote_average > 0 }">
@@ -191,30 +233,33 @@ const secondaryFilterCount = computed(() => {
         </span>
         <VSlider
           v-model="filterParams.vote_average"
+          thumb-label
           max="10"
           min="0"
-          :step="1"
+          :step="0.5"
           density="compact"
           class="app-filter-slider align-center"
           hide-details
         />
-        <label class="app-filter-vote-count">
-          <span class="app-filter-vote-prefix">{{ t('tmdb.voteCount') }} ≥</span>
-          <VTextField
-            v-model="filterParams.vote_count"
-            variant="plain"
-            density="compact"
-            type="number"
-            hide-details
-            single-line
-            class="app-filter-vote-input num"
-          />
-        </label>
+        <VTextField
+          v-model="filterParams.vote_average"
+          variant="outlined"
+          width="5rem"
+          density="compact"
+          type="number"
+          min="0"
+          max="10"
+          step="0.5"
+          hide-details
+          single-line
+          class="app-filter-vote-input num"
+          @blur="normalizeRating"
+        />
       </div>
     </div>
   </AppFilterBar>
 
   <div>
-    <MediaCardListView :key="currentKey" :apipath="`discover/tmdb_${type}`" :params="filterParams" hide-type-badge />
+    <MediaCardListView :key="currentKey" :apipath="`discover/tmdb_${type}`" :params="listParams" hide-type-badge />
   </div>
 </template>

@@ -241,7 +241,7 @@ describe('SearchBarDialog media source selection', () => {
       inheritAttrs: false,
       setup: () => () => h(SearchBarDialog, { ref: dialog, modelValue: false }),
     })
-    const { router } = await renderSearchBar({ searchPermission: true }, host)
+    const { router } = await renderSearchBar({ searchPermission: true, managePermission: true }, host)
     const page = () => dialog.value!.nativeSearchPage()
     page().onQuery?.('关键词')
     const category = (type: string) =>
@@ -283,7 +283,7 @@ describe('SearchBarDialog media source selection', () => {
       inheritAttrs: false,
       setup: () => () => h(SearchBarDialog, { ref: dialog, modelValue: false }),
     })
-    const { router } = await renderSearchBar({ searchPermission: true }, host)
+    const { router } = await renderSearchBar({ searchPermission: true, managePermission: true }, host)
     const page = () => dialog.value!.nativeSearchPage()
     page().onQuery?.('关键词')
     const category = (type: string) =>
@@ -320,7 +320,7 @@ describe('SearchBarDialog media source selection', () => {
       inheritAttrs: false,
       setup: () => () => h(SearchBarDialog, { ref: dialog, modelValue: false }),
     })
-    await renderSearchBar({ searchPermission: true }, host)
+    await renderSearchBar({ searchPermission: true, managePermission: true }, host)
     const page = () => dialog.value!.nativeSearchPage()
     page().onQuery?.('关键词')
     const category = () => page().sections.find(section => section.id === 'resources')!.items[1]

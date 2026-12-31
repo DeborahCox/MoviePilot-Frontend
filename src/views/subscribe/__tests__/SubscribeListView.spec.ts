@@ -9,6 +9,7 @@ import {
   cancelSubscriptionExecutionBatchHandler,
   saveSubscribeOrderConfigHandler,
   subscribeApiUrls,
+  subscribeHistoryHandler,
   subscribePageHandler,
   subscriptionExecutionBatchesHandler,
   subscribeOrderConfigHandler,
@@ -54,10 +55,12 @@ const SubscribeCardStub = defineComponent({
   name: 'SubscribeCard',
   props: {
     batchMode: Boolean,
+    isHistory: Boolean,
     media: { type: Object as PropType<Subscribe>, required: true },
     selected: Boolean,
     sortable: Boolean,
     source: { type: Object as PropType<SubscribeSource | null>, default: null },
+    showSubscriber: Boolean,
   },
   emits: ['remove', 'save', 'select'],
   setup(props, { emit }) {
@@ -69,8 +72,10 @@ const SubscribeCardStub = defineComponent({
           'data-page-open': String(Boolean(props.media.page_open)),
           'data-selected': String(props.selected),
           'data-sortable': String(props.sortable),
+          'data-history': String(props.isHistory),
+          'data-show-subscriber': String(props.showSubscriber),
           'data-source': props.source ? `${props.source.kind}:${props.source.label}` : '',
-          'data-testid': `subscribe-card-${props.media.id}`,
+          'data-testid': `subscribe-card-${props.isHistory ? 'h-' : ''}${props.media.id}`,
         },
         [
           h('span', props.media.name),
@@ -252,6 +257,8 @@ interface RenderListOptions {
     SubscriptionBatchStatus[] | ((url: URL) => SubscriptionBatchStatus[] | Promise<SubscriptionBatchStatus[]>)
   batchStatus?: number
   onBatchRequest?: (url: URL) => void
+  historyResponse?: Subscribe[] | ((url: URL) => Subscribe[] | Promise<Subscribe[]>)
+  onHistoryRequest?: (url: URL) => void
   keyword?: string
   listResponse?: Subscribe[] | ((url: URL) => Subscribe[] | Promise<Subscribe[]>)
   listStatus?: number
@@ -281,6 +288,7 @@ async function renderList(options: RenderListOptions = {}) {
   server.use(
     subscribeOrderConfigHandler(type, options.orderValue, options.orderStatus ?? 200, options.onOrderRequest),
     subscribePageHandler(options.listResponse ?? [], options.listStatus ?? 200, options.onListRequest, customOrderIds),
+    subscribeHistoryHandler(type, options.historyResponse ?? [], 200, options.onHistoryRequest ?? (() => {})),
     subscriptionExecutionBatchesHandler(
       options.batchResponse ?? [],
       options.batchStatus ?? 200,
@@ -415,6 +423,93 @@ describe('SubscribeListView loading and filtering', () => {
     expect(listRequested.mock.calls[0][0].searchParams.get('count')).toBe('24')
     expect(listRequested.mock.calls[0][0].searchParams.get('type')).toBe('电影')
     expect(screen.getByTestId('sort-by-state')).toHaveTextContent('date')
+  })
+
+  it('renders active and completed history together with collision-proof keys', async () => {
+    const historyRequested = vi.fn()
+    await renderList({
+      listResponse: [movie(1, 'Active movie')],
+      historyResponse: [movie(1, 'Finished movie', { date: '2026-08-01T00:00:00+00:00' })],
+      onHistoryRequest: historyRequested,
+    })
+
+    expect(await screen.findByText('Active movie')).toBeInTheDocument()
+    expect(await screen.findByText('Finished movie')).toBeInTheDocument()
+    expect(screen.getByTestId('subscribe-card-1')).toHaveAttribute('data-history', 'false')
+    expect(screen.getByTestId('subscribe-card-h-1')).toHaveAttribute('data-history', 'true')
+    expect(historyRequested.mock.calls[0][0].href).toContain(subscribeApiUrls.historyByType('电影'))
+    expect(historyRequested.mock.calls[0][0].searchParams.get('page')).toBe('1')
+    expect(historyRequested.mock.calls[0][0].searchParams.get('count')).toBe('30')
+    expect(screen.getByText(/已完成的历史/)).toBeInTheDocument()
+  })
+
+  it('adds newly archived history on silent refresh without dropping loaded items', async () => {
+    const historyRequested = vi.fn()
+    const initial = [
+      movie(10, 'Earlier history', { date: '2026-08-01T00:00:00+00:00' }),
+      movie(11, 'Older history', { date: '2026-07-01T00:00:00+00:00' }),
+    ]
+    const archived = movie(12, 'Just archived', { date: '2026-11-28T23:04:44+00:00' })
+    const { rerender } = await renderList({
+      historyResponse: sequenceResponse([initial, [archived, ...initial]]),
+      onHistoryRequest: historyRequested,
+    })
+
+    expect(await screen.findByText('Earlier history')).toBeInTheDocument()
+    expect(historyRequested).toHaveBeenCalledTimes(1)
+
+    // 切走再切回 tab 触发 useKeepAliveRefresh 的静默刷新。
+    await rerender({ active: false })
+    await rerender({ active: true })
+
+    await waitFor(() => expect(screen.getByText('Just archived')).toBeInTheDocument())
+    expect(screen.getByText('Earlier history')).toBeInTheDocument()
+    expect(screen.getByText('Older history')).toBeInTheDocument()
+    expect(screen.getAllByText('Earlier history')).toHaveLength(1)
+    expect(historyRequested).toHaveBeenCalledTimes(2)
+    expect((historyRequested.mock.calls[1][0] as URL).searchParams.get('page')).toBe('1')
+  })
+
+  it('keeps loaded history pages intact during a silent refresh', async () => {
+    const firstPage = Array.from({ length: 30 }, (_, index) => movie(100 + index, `Page one ${index}`))
+    const secondPage = [movie(200, 'Page two item')]
+    const updatedFirstPage = [movie(300, 'Freshly archived'), ...firstPage]
+    const { rerender } = await renderList({
+      historyResponse: sequenceResponse([firstPage, secondPage, updatedFirstPage]),
+    })
+
+    expect(await screen.findByText('Page one 0')).toBeInTheDocument()
+    await fireEvent.click(screen.getByRole('button', { name: '加载更多' }))
+    expect(await screen.findByText('Page two item')).toBeInTheDocument()
+
+    await rerender({ active: false })
+    await rerender({ active: true })
+
+    expect(await screen.findByText('Freshly archived')).toBeInTheDocument()
+    expect(screen.getByText('Page one 0')).toBeInTheDocument()
+    expect(screen.getByText('Page two item')).toBeInTheDocument()
+  })
+
+  it('refreshes history on the idle poll timer even when batches do not change', async () => {
+    vi.useFakeTimers()
+    const historyRequested = vi.fn()
+    await renderList({
+      historyResponse: sequenceResponse([
+        [movie(10, 'History before archive')],
+        [movie(11, 'History after archive'), movie(10, 'History before archive')],
+      ]),
+      onHistoryRequest: historyRequested,
+    })
+    await flushAsync()
+    expect(historyRequested).toHaveBeenCalledTimes(1)
+
+    // 批次保持空闲，不会触发列表刷新；只有 history 的独立轮询应当补进新归档项。
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushAsync()
+
+    expect(historyRequested).toHaveBeenCalledTimes(2)
+    expect(await screen.findByText('History after archive')).toBeInTheDocument()
+    expect(screen.getByText('History before archive')).toBeInTheDocument()
   })
 
   it('shows batch progress and sends cancellation to the stable batch endpoint', async () => {
@@ -974,6 +1069,31 @@ describe('SubscribeListView loading and filtering', () => {
     expect(await screen.findByText('Own movie')).toBeInTheDocument()
     expect(screen.getByText('Other movie')).toBeInTheDocument()
     expect(screen.queryByText('Other TV')).not.toBeInTheDocument()
+    expect(card(1)).toHaveAttribute('data-show-subscriber', 'true')
+    expect(card(2)).toHaveAttribute('data-show-subscriber', 'true')
+  })
+
+  it('keeps subscriber metadata overlay superuser-only on both active and history cards', async () => {
+    await renderList({
+      listResponse: [movie(1, 'Active movie', { username: 'tester' })],
+      historyResponse: [movie(2, 'Finished movie', { username: 'tester' })],
+      superUser: true,
+    })
+    expect(await screen.findByText('Active movie')).toBeInTheDocument()
+    expect(await screen.findByText('Finished movie')).toBeInTheDocument()
+    expect(card(1)).toHaveAttribute('data-show-subscriber', 'true')
+    expect(screen.getByTestId('subscribe-card-h-2')).toHaveAttribute('data-show-subscriber', 'true')
+  })
+
+  it('hides subscriber metadata overlay for normal users', async () => {
+    await renderList({
+      listResponse: [movie(1, 'Own movie', { username: 'tester' })],
+      historyResponse: [movie(2, 'Finished movie', { username: 'tester' })],
+    })
+    expect(await screen.findByText('Own movie')).toBeInTheDocument()
+    expect(await screen.findByText('Finished movie')).toBeInTheDocument()
+    expect(card(1)).toHaveAttribute('data-show-subscriber', 'false')
+    expect(screen.getByTestId('subscribe-card-h-2')).toHaveAttribute('data-show-subscriber', 'false')
   })
 
   it('marks subscription sources only when more than one source is visible', async () => {

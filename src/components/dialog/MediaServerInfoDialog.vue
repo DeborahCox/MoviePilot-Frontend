@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import api from '@/api'
-import type { MediaServerConf, MediaServerLibrary } from '@/api/types'
+import type { MediaServerConf, MediaServerLibrary, User } from '@/api/types'
 import { cloneDeep } from 'lodash-es'
 import { useToast } from 'vue-toastification'
 import { useI18n } from 'vue-i18n'
 import { useDisplay } from 'vuetify'
+import { useConnectionTest } from '@/composables/useConnectionTest'
+import ConnectionTestPanel from '@/components/system/ConnectionTestPanel.vue'
 
 // 显示器宽度
 const display = useDisplay()
@@ -38,6 +40,23 @@ const emit = defineEmits(['update:modelValue', 'close', 'done', 'change'])
 // 提示框
 const $toast = useToast()
 
+const {
+  state: connectionState,
+  run: runConnectionTest,
+  reset: resetConnectionTest,
+} = useConnectionTest({
+  category: 'mediaserver',
+  snapshotOf: () => ({
+    type: mediaServerInfo.value.type,
+    name: mediaServerInfo.value.name,
+    config: { ...mediaServerInfo.value.config },
+  }),
+  notify: result => {
+    if (result.connected) $toast.success(t('connection.testSuccess'))
+    else $toast.error(t('connection.testFailed'))
+  },
+})
+
 // 媒体服务器详情弹窗
 const mediaServerInfoDialog = computed({
   get: () => props.modelValue,
@@ -53,7 +72,20 @@ const mediaServerInfo = ref<MediaServerConf>({
   type: '',
   enabled: false,
   config: {},
+  allowed_users: [],
 })
+
+// 允许的用户选项，item-title 显示昵称或用户名，item-value 使用用户名
+const userOptions = ref<{ title: string; value: string }[]>([])
+
+/** 加载用户列表，供“允许的用户”多选使用；无权限时静默降级为空列表。 */
+async function loadUserOptions() {
+  const users = await api.get<User[]>('user/', { feedback: 'silent' }).catch(() => null)
+  userOptions.value = (users || []).map(user => ({
+    title: user.nickname || user.name,
+    value: user.name,
+  }))
+}
 
 // 同步媒体库选项
 const librariesOptions = ref<{ title: string; value: string | undefined }[]>([
@@ -169,6 +201,7 @@ function selectUgreenConnectionMode(mode: 'internal' | 'media_service') {
 
 /** 初始化媒体服务器编辑表单数据。 */
 function initializeMediaServerInfo() {
+  resetConnectionTest()
   loadLibrary(props.mediaserver.name)
   mediaServerInfo.value = cloneDeep(props.mediaserver)
   if (mediaServerInfo.value.type === 'ugreen') {
@@ -231,8 +264,15 @@ async function loadLibrary(server: string) {
   }
 }
 
+watch(
+  () => [mediaServerInfo.value.name, mediaServerInfo.value.type, mediaServerInfo.value.config],
+  () => resetConnectionTest(),
+  { deep: true },
+)
+
 onMounted(() => {
   initializeMediaServerInfo()
+  void loadUserOptions()
 })
 </script>
 
@@ -259,6 +299,25 @@ onMounted(() => {
           <VRow>
             <VCol cols="12" md="6">
               <VSwitch v-model="mediaServerInfo.enabled" :label="t('mediaserver.enableMediaServer')" />
+            </VCol>
+          </VRow>
+          <VRow>
+            <VCol cols="12">
+              <VAutocomplete
+                v-model="mediaServerInfo.allowed_users"
+                :label="t('mediaserver.allowedUsers')"
+                :items="userOptions"
+                item-title="title"
+                item-value="value"
+                multiple
+                chips
+                closable-chips
+                clearable
+                density="compact"
+                :hint="t('mediaserver.allowedUsersHint')"
+                persistent-hint
+                prepend-inner-icon="mdi-account-multiple"
+              />
             </VCol>
           </VRow>
           <VRow v-if="mediaServerInfo.type == 'emby'">
@@ -1033,8 +1092,21 @@ onMounted(() => {
           </VRow>
         </VForm>
       </VCardText>
+      <VCardText class="pt-0">
+        <ConnectionTestPanel :state="connectionState" />
+      </VCardText>
       <VCardActions class="app-dialog-actions">
         <VSpacer />
+        <VBtn
+          color="info"
+          variant="tonal"
+          @click="runConnectionTest"
+          :loading="connectionState.testing"
+          :disabled="connectionState.testing"
+          prepend-icon="mdi-lan-connect"
+        >
+          {{ t('connection.testButton') }}
+        </VBtn>
         <VBtn color="primary" variant="flat" @click="saveMediaServerInfo" prepend-icon="mdi-content-save" class="px-5">
           {{ t('common.confirm') }}
         </VBtn>

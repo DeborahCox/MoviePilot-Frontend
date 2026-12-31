@@ -2,7 +2,7 @@ import type { User } from '@/api/types'
 import { clearSharedDialogs } from '@/composables/useSharedDialog'
 import { defineStore } from 'pinia'
 import type { userState } from '@/stores/types'
-import { DEFAULT_PERMISSIONS } from '@/utils/permission'
+import { DEFAULT_PERMISSIONS, normalizeUserPermissions } from '@/utils/permission'
 
 let pendingUserHydration: Promise<boolean> | null = null
 
@@ -40,11 +40,7 @@ export const useUserStore = defineStore('user', {
       this.level = level
     },
     setPermissions(permissions: object) {
-      const mergedPermissions = { ...DEFAULT_PERMISSIONS, ...permissions }
-      this.permissions = {
-        ...mergedPermissions,
-        features: { ...mergedPermissions.features },
-      }
+      this.permissions = normalizeUserPermissions(permissions)
     },
     loginUser(payload: userState) {
       this.setSuperUser(payload.superUser)

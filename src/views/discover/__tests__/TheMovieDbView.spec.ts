@@ -12,7 +12,7 @@ const INITIAL_PARAMS = {
   with_keywords: '',
   with_watch_providers: '',
   vote_average: 0,
-  vote_count: 10,
+  release_year: '',
   release_date: '',
 }
 
@@ -77,7 +77,7 @@ describe('TheMovieDbView', () => {
     })
   })
 
-  it('preserves shared filters and the current numeric input types across type changes', async () => {
+  it('preserves shared filters and the current rating across type changes', async () => {
     const user = userEvent.setup()
     await renderView()
 
@@ -86,9 +86,6 @@ describe('TheMovieDbView', () => {
     await user.click(screen.getByText('中文'))
     screen.getByRole('slider').focus()
     await user.keyboard('{ArrowRight}'.repeat(7))
-    const voteCount = screen.getByRole('spinbutton')
-    await user.clear(voteCount)
-    await user.type(voteCount, '25')
     await user.click(screen.getByText('电视剧'))
 
     await waitFor(() => {
@@ -99,8 +96,102 @@ describe('TheMovieDbView', () => {
           sort_by: 'vote_average.desc',
           with_genres: '16',
           with_original_language: 'zh',
-          vote_average: 7,
-          vote_count: '25',
+          vote_average: 3.5,
+        },
+      })
+    })
+  })
+
+  it('sends numeric zero when the rating field is cleared, while keeping the input clearable', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    const rating = screen.getByRole('spinbutton')
+    await user.clear(rating)
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList).params.vote_average).toBe(0)
+    })
+    expect((rating as HTMLInputElement).value).toBe('')
+  })
+
+  it('normalizes an emptied rating to zero on blur', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    const rating = screen.getByRole('spinbutton')
+    await user.clear(rating)
+    await user.tab()
+
+    await waitFor(() => {
+      expect((rating as HTMLInputElement).value).toBe('0')
+      expect(latestMediaListRequest(mediaList).params.vote_average).toBe(0)
+    })
+  })
+
+  it('steps the rating slider by half points and mirrors the value into the number field', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    screen.getByRole('slider').focus()
+    await user.keyboard('{ArrowRight}')
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList).params.vote_average).toBe(0.5)
+      expect((screen.getByRole('spinbutton') as HTMLInputElement).value).toBe('0.5')
+    })
+  })
+
+  it('accepts an exact rating typed into the number field and syncs the slider', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    const rating = screen.getByRole('spinbutton')
+    await user.clear(rating)
+    await user.type(rating, '8.5')
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList).params.vote_average).toBe(8.5)
+      expect(screen.getByRole('slider').getAttribute('aria-valuenow')).toBe('8.5')
+    })
+  })
+
+  it('sends the decade code when a decade chip is selected', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    await user.click(screen.getByText('2020年代', { exact: true }))
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList).params.release_year).toBe('2020s')
+    })
+  })
+
+  it('sends the current year code when the current year chip is selected', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    const currentYear = String(new Date().getFullYear())
+    await user.click(screen.getByText(currentYear, { exact: true }))
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList).params.release_year).toBe(currentYear)
+    })
+  })
+
+  it('keeps the selected year when switching between movie and TV types', async () => {
+    const user = userEvent.setup()
+    await renderView()
+
+    await user.click(screen.getByText('2020年代', { exact: true }))
+    await user.click(screen.getByText('电视剧'))
+
+    await waitFor(() => {
+      expect(latestMediaListRequest(mediaList)).toEqual({
+        apipath: 'discover/tmdb_tvs',
+        params: {
+          ...INITIAL_PARAMS,
+          release_year: '2020s',
         },
       })
     })

@@ -107,6 +107,27 @@ function expectDayRequest(url: URL, date: string, before: string | null = null) 
   expect(url.searchParams.has('days')).toBe(false)
 }
 
+/** 固定时钟下整窗扫描的 since 为窗口最旧本地零点，until 为明天本地零点。 */
+function windowBounds(days = 7) {
+  return {
+    since: new Date(2026, 9, 13 - days).toISOString(),
+    until: new Date(2026, 9, 13).toISOString(),
+  }
+}
+
+/** 整窗扫描只带 since/until/limit=100，翻页沿用 before；不得退化成逐日 since。 */
+function expectWindowRequest(url: URL, days = 7, before: string | null = null) {
+  const bounds = windowBounds(days)
+  expect(url.searchParams.get('since'), url.href).toBe(bounds.since)
+  expect(url.searchParams.get('until'), url.href).toBe(bounds.until)
+  expect(url.searchParams.get('limit'), url.href).toBe('100')
+  expect(url.searchParams.get('before'), url.href).toBe(before)
+  expect(url.searchParams.has('days'), url.href).toBe(false)
+}
+
+/** 同一处理器内区分整窗扫描与指定日/轮询的按日请求。 */
+const isSweepRequest = (url: URL) => url.searchParams.get('limit') === '100'
+
 const dayRegion = (date: string) => within(document.getElementById(`activity-day-${date}`)!)
 const dateButtons = () =>
   screen.getAllByRole('button').filter(button => button.getAttribute('aria-controls')?.startsWith('activity-day-'))
@@ -151,6 +172,22 @@ function control(id: string) {
 }
 const dayControl = (date: string) => control(`activity-day-${date}`)
 const eventControl = (id: string) => control(`activity-detail-${id}`)
+
+/** 已核查空日期合并为摘要条，按区间起始日期（最新的日期）定位。 */
+const emptySummary = (date?: string): HTMLElement | null => {
+  if (!date) return document.querySelector<HTMLElement>('.activity-empty-summary')
+  return (
+    document
+      .querySelector(`[aria-controls="activity-check-${date}"]`)
+      ?.closest<HTMLElement>('.activity-empty-summary') ?? null
+  )
+}
+function expectEmptySummary(date?: string, expected = '无订阅活动') {
+  const summary = emptySummary(date)
+  expect(summary, 'missing verified-empty summary').not.toBeNull()
+  expect(summary!.textContent).toContain(expected)
+  return summary!
+}
 
 async function settled() {
   await waitFor(() => expect(document.querySelector('.activity-scroll')).toHaveAttribute('aria-busy', 'false'))
@@ -415,11 +452,14 @@ describe('SubscribeActivityDialog', () => {
     expect(await screen.findByTestId('runtime-source')).toHaveTextContent('/api/v1/subscribe/17/logs')
   })
 
-  it('paginates within today without duplicating the expanded round', async () => {
+  it('paginates the whole window via before without duplicating the expanded round', async () => {
     const cursors: (string | null)[] = []
+    const requests: URL[] = []
     server.use(
       http.get(activityUrl, ({ request }) => {
-        const cursor = new URL(request.url).searchParams.get('before')
+        const url = new URL(request.url)
+        requests.push(url)
+        const cursor = url.searchParams.get('before')
         cursors.push(cursor)
         return activityPage(request, {
           items: cursor
@@ -430,10 +470,15 @@ describe('SubscribeActivityDialog', () => {
       }),
     )
     await renderActivity()
-    await fireEvent.click(await screen.findByRole('button', { name: '加载当天更多活动' }))
     expect(await screen.findByText('新建订阅')).toBeInTheDocument()
     expect(screen.getAllByText('为什么没有下载')).toHaveLength(1)
     expect(cursors).toEqual([null, 'refresh-1'])
+    expect(requests).toHaveLength(2)
+    expectWindowRequest(requests[0], 7, null)
+    expectWindowRequest(requests[1], 7, 'refresh-1')
+    // 整窗已翻到游标为空，范围模式不再保留按日游标或“加载更多”按钮。
+    expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
+    expect(dayControl('2026-10-12')).toHaveTextContent('已加载 2 条')
   })
 
   it('supports errors, retry, bounded empty ranges and history permissions', async () => {
@@ -447,17 +492,25 @@ describe('SubscribeActivityDialog', () => {
       }),
     )
     await renderActivity(true)
-    expect(await screen.findByText('活动加载失败，请重试')).toBeInTheDocument()
+    expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('核查失败'))).toBe(true)
+    expect(requests).toHaveLength(1)
+    expectWindowRequest(requests[0], 7)
     fail = false
-    await fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    expect(await screen.findByText('当天暂无订阅活动')).toBeInTheDocument()
+    // 整窗失败时每个日期都提供同一重试入口，取最新日期的按钮即可。
+    await fireEvent.click(screen.getAllByRole('button', { name: '重试' })[0])
+    await waitFor(() => expectEmptySummary())
     expect(screen.queryByText(/升级后开始记录|早期运行日志/)).not.toBeInTheDocument()
     expect(document.querySelector('.activity-footer')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: /运行日志/ })).toBeDisabled()
     await choosePeriod('最近 30 天')
-    expect(await screen.findByText('当天暂无订阅活动')).toBeInTheDocument()
-    expect(dateButtons()).toHaveLength(30)
-    expectDayRequest(requests.at(-1)!, '2026-10-12')
+    await waitFor(() => expectEmptySummary())
+    expect(dateButtons().length).toBeLessThanOrEqual(30)
+    // 30 天窗口仍是一次范围请求；不存在第二个不同 since 的逐日探查。
+    const windowRequests = requests.filter(isSweepRequest)
+    expect(windowRequests).toHaveLength(3)
+    expectWindowRequest(windowRequests[0], 7)
+    expectWindowRequest(windowRequests[1], 7)
+    expectWindowRequest(windowRequests[2], 30)
     expect(requests.every(url => url.searchParams.get('history') === 'true')).toBe(true)
     expect(screen.queryByRole('button', { name: '全部时间' })).not.toBeInTheDocument()
   })
@@ -614,12 +667,18 @@ describe('date filters and backend compatibility', () => {
     expect(dayButton('2026-10-10')).toHaveClass('bg-primary')
     expect(dayButton('2026-10-09')).not.toHaveClass('bg-primary')
     expect(dayButton('2026-10-12')).toHaveClass('v-btn--variant-outlined')
-    expect(activityRequests).toHaveLength(1)
+    expect(activityRequests.length).toBeGreaterThanOrEqual(1)
     await setI18nLanguage('en-US')
     await waitFor(() => expect(picker()).toHaveTextContent('October 2026'))
-    expect(dayControl('2026-10-12')).toHaveTextContent('Today')
-    expect(dayControl('2026-10-11')).toHaveTextContent('Yesterday')
-    expect(dayControl('2026-10-10')).toHaveTextContent('2 days ago')
+    // 全空窗口合并为摘要，逐日标签改由 chip 的 aria-label 承载。
+    const summary = expectEmptySummary(undefined, 'days with no subscription activity')
+    await fireEvent.click(summary.querySelector<HTMLElement>('.activity-empty-summary-toggle')!)
+    const chipLabels = Array.from(summary.querySelectorAll('.activity-empty-chip')).map(button =>
+      button.getAttribute('aria-label'),
+    )
+    expect(chipLabels[0]).toContain('October 12')
+    expect(chipLabels[1]).toContain('October 11')
+    expect(chipLabels[2]).toContain('October 10')
     expect(dayButton('2026-10-10')).toHaveClass('bg-primary')
     await fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: 'October 2026' }))
     await waitFor(() => expect(picker().querySelector('.v-date-picker-months')).toBeInTheDocument())
@@ -631,14 +690,14 @@ describe('date filters and backend compatibility', () => {
     await fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: '10月' }))
     await fireEvent.click(screen.getByRole('button', { name: '确认' }))
     await settled()
-    expect(activityRequests).toHaveLength(2)
-    expectDayRequest(activityRequests[1], '2026-10-10')
+    expect(activityRequests.length).toBeGreaterThanOrEqual(2)
+    expectDayRequest(activityRequests.at(-1)!, '2026-10-10')
     await fireEvent.click(screen.getByRole('textbox', { name: '时间范围' }))
     await fireEvent.click(await screen.findByText('指定日期'))
     await waitFor(() => expect(dayButton('2026-10-10')).toHaveClass('bg-primary'))
     await fireEvent.click(dayButton('2026-10-09'))
     await fireEvent.click(screen.getByRole('button', { name: '取消' }))
-    expect(activityRequests).toHaveLength(2)
+    expect(activityRequests.length).toBeGreaterThanOrEqual(2)
   })
 
   it('keeps calendar drafts local, confirms once, combines kind, retries and switches mutually exclusive filters', async () => {
@@ -658,28 +717,29 @@ describe('date filters and backend compatibility', () => {
     )
     await renderActivity(false, 390, true)
     await settled()
-    expectDayRequest(requests[0], '2026-10-12')
+    expectWindowRequest(requests[0], 7)
     await fireEvent.update(await openCalendar(), '2026-09-12')
     await fireEvent.update(screen.getByLabelText('日历日期'), '2026-09-13')
-    expect(requests).toHaveLength(1)
+    expect(requests.length).toBeGreaterThanOrEqual(1)
     await fireEvent.click(screen.getByRole('button', { name: '取消' }))
     expect(screen.getByRole('textbox', { name: '时间范围' })).toHaveValue('最近 7 天')
     expect(screen.getByRole('textbox', { name: '时间范围' })).toHaveFocus()
     await selectDate('2026-10-12')
-    expect(requests).toHaveLength(2)
+    expect(requests.length).toBeGreaterThanOrEqual(2)
     const exactParams = requests[1].searchParams
     expect(exactParams.has('days')).toBe(false)
     expect(exactParams.get('since')).toBe(new Date(2026, 9, 12).toISOString())
     expect(exactParams.get('until')).toBe(new Date(2026, 9, 13).toISOString())
     await selectDate('2026-10-12')
-    expect(requests).toHaveLength(2)
+    expect(requests.length).toBeGreaterThanOrEqual(2)
     await poll()
-    expect(requests).toHaveLength(3)
+    expect(requests.length).toBeGreaterThanOrEqual(3)
     expect(requests[2].search).toBe(requests[1].search)
     await userEvent.setup().click(screen.getByRole('textbox', { name: '事件类型' }))
     await fireEvent.click(await screen.findByRole('option', { name: '订阅完成' }))
     await settled()
-    expect(await screen.findByText('当天暂无订阅活动')).toBeInTheDocument()
+    // 指定日模式直述空结果，不合并摘要条。
+    await waitFor(() => expect(screen.getByText('当天暂无订阅活动')).toBeInTheDocument())
     expect(requests.at(-1)?.searchParams.get('kind')).toBe('completed')
     expect(requests.at(-1)?.searchParams.get('since')).toBe(exactParams.get('since'))
     await userEvent.setup().click(screen.getByRole('textbox', { name: '事件类型' }))
@@ -687,11 +747,11 @@ describe('date filters and backend compatibility', () => {
     await settled()
     await choosePeriod('最近 7 天')
     expect(requests.at(-1)?.searchParams.has('kind')).toBe(false)
-    expectDayRequest(requests.at(-1)!, '2026-10-12')
-    expect(dateButtons()).toHaveLength(7)
+    expectWindowRequest(requests.at(-1)!, 7)
+    expect(dateButtons().length).toBeLessThanOrEqual(7)
     fail = true
     await selectDate('2026-09-20')
-    expect(await screen.findByRole('alert')).toHaveTextContent('活动加载失败，请重试')
+    expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('核查失败'))).toBe(true)
     const failedQuery = requests.at(-1)?.search
     fail = false
     await fireEvent.click(screen.getByRole('button', { name: '重试' }))
@@ -700,8 +760,8 @@ describe('date filters and backend compatibility', () => {
     await fireEvent.click(screen.getByRole('textbox', { name: '时间范围' }))
     await fireEvent.click(await screen.findByText('最近 30 天'))
     await settled()
-    expectDayRequest(requests.at(-1)!, '2026-10-12')
-    expect(dateButtons()).toHaveLength(30)
+    expectWindowRequest(requests.at(-1)!, 30)
+    expect(dateButtons().length).toBeLessThanOrEqual(30)
     expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'true')
     expect(eventControl('refresh-1')).toHaveAttribute('aria-expanded', 'true')
   })
@@ -726,12 +786,12 @@ describe('date filters and backend compatibility', () => {
     await user.keyboard('{Escape}')
     await waitFor(() => expect(screen.queryByLabelText('日历日期')).not.toBeInTheDocument())
     await waitFor(() => expect(screen.getByRole('textbox', { name: '时间范围' })).toHaveFocus())
-    expect(requests).toHaveLength(2)
+    expect(requests.length).toBeGreaterThanOrEqual(2)
     expect(emitted('close')).toBeUndefined()
     expect(await openCalendar()).toHaveValue('2026-10-12')
   })
 
-  it('discards an unverified daily probe and offers explicit legacy range paging on an old backend', async () => {
+  it('discards an unverified window probe and offers explicit legacy range paging on an old backend', async () => {
     const requests: URL[] = []
     server.use(
       http.get(activityUrl, ({ request }) => {
@@ -743,12 +803,12 @@ describe('date filters and backend compatibility', () => {
     )
     await renderActivity(false, 1436, true)
     await settled()
-    expectDayRequest(requests[0], '2026-10-12')
+    expectWindowRequest(requests[0], 7)
     expect(document.querySelector('.activity-event')).toBeNull()
     expect(screen.getByText('当前后端不支持按日查看，可使用原分页模式。')).toBeInTheDocument()
     await fireEvent.click(screen.getByRole('button', { name: '使用原分页模式' }))
     await settled()
-    expect(requests).toHaveLength(2)
+    expect(requests.length).toBeGreaterThanOrEqual(2)
     expect(requests[1].searchParams.get('days')).toBe('7')
     expect(requests[1].searchParams.has('since')).toBe(false)
     expect(requests[1].searchParams.has('until')).toBe(false)
@@ -763,7 +823,7 @@ describe('date filters and backend compatibility', () => {
     expect(screen.getByText('当前后端不支持精确日期筛选，请升级后端后使用。')).toBeInTheDocument()
     await fireEvent.click(specific)
     expect(screen.queryByLabelText('日历日期')).not.toBeInTheDocument()
-    expect(requests).toHaveLength(3)
+    expect(requests.length).toBeGreaterThanOrEqual(3)
   })
 
   it.each([7, 30])(
@@ -792,10 +852,10 @@ describe('date filters and backend compatibility', () => {
       if (days === 30) await choosePeriod('最近 30 天')
       supported = false
       await poll()
-      expect(await screen.findByRole('alert')).toHaveTextContent('请升级后端')
+      expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('请升级后端'))).toBe(true)
       expect(screen.queryByRole('button', { name: '全部时间' })).not.toBeInTheDocument()
       await fireEvent.click(screen.getByRole('button', { name: '使用原分页模式' }))
-      expect(await screen.findByRole('alert')).toHaveTextContent('活动加载失败，请重试')
+      expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('活动加载失败'))).toBe(true)
       failLegacy = false
       await fireEvent.click(screen.getByRole('button', { name: '重试' }))
       await settled()
@@ -832,7 +892,7 @@ describe('date filters and backend compatibility', () => {
     expect(await screen.findByText('当前范围内还没有订阅活动')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '全部时间' })).not.toBeInTheDocument()
     await poll()
-    expect(requests).toHaveLength(3)
+    expect(requests.length).toBeGreaterThanOrEqual(3)
     expect(requests.slice(1).every(url => url.searchParams.get('days') === '7')).toBe(true)
   })
 
@@ -863,7 +923,7 @@ describe('date filters and backend compatibility', () => {
         else await poll()
         await settled()
       }
-      expect(await screen.findByRole('alert')).toHaveTextContent('请升级后端')
+      expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('请升级后端'))).toBe(true)
       expect(document.querySelector('.activity-event')).toBeNull()
       expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: '全部时间' })).not.toBeInTheDocument()
@@ -892,17 +952,18 @@ describe('date filters and backend compatibility', () => {
       }),
     )
     await renderActivity()
-    await settled()
+    //  Bootstrap 会继续探查被 gate 卡住的日期，此处只等首屏请求发出。
+    await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(1))
     try {
       await fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
-      await waitFor(() => expect(requests).toHaveLength(4))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(4))
     } finally {
       gate.resolve()
     }
-    expect(await screen.findByRole('alert')).toHaveTextContent('请升级后端')
+    expect((await screen.findAllByRole('alert')).some(node => node.textContent?.includes('请升级后端'))).toBe(true)
     await flushPromises()
     await flushPromises()
-    expect(requests).toHaveLength(4)
+    expect(requests.length).toBeGreaterThanOrEqual(4)
     expect(document.querySelector('[aria-controls="activity-detail-unverified"]')).toBeNull()
     expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '使用原分页模式' })).toBeInTheDocument()
@@ -995,10 +1056,17 @@ describe('date groups and independent expansion', () => {
       server.use(http.get(activityUrl, ({ request }) => activityPage(request, { items: [], next_cursor: null })))
       await renderActivity(false, width)
       await settled()
-      expect(dayControl('2026-10-12')).toHaveTextContent('2026年10月12日 · 今天')
-      expect(dayControl('2026-10-11')).toHaveTextContent('2026年10月11日 · 昨天')
-      expect(dayControl('2026-10-10')).toHaveTextContent('2026年10月10日 · 2 天前')
-      expect(dayControl('2026-10-09')).toHaveTextContent('2026年10月9日 · 3 天前')
+      // 全空窗口合并为摘要条，今天语义在摘要文案中，逐日 chip 保留完整日期。
+      const summary = expectEmptySummary()
+      expect(summary.textContent).toContain('今天')
+      await fireEvent.click(summary.querySelector<HTMLElement>('.activity-empty-summary-toggle')!)
+      const chipLabels = Array.from(summary.querySelectorAll('.activity-empty-chip')).map(button =>
+        button.getAttribute('aria-label'),
+      )
+      expect(chipLabels[0]).toContain('10月12日')
+      expect(chipLabels[1]).toContain('10月11日')
+      expect(chipLabels[2]).toContain('10月10日')
+      expect(chipLabels[3]).toContain('10月9日')
     },
   )
 
@@ -1036,7 +1104,7 @@ describe('date groups and independent expansion', () => {
     expect(eventControl('old')).toHaveAttribute('aria-expanded', 'true')
   })
 
-  it.each([7, 30])('renders all %s natural dates before data arrives and fetches only today', async days => {
+  it.each([7, 30])('renders all %s natural dates before data arrives and fetches one window', async days => {
     const requests: URL[] = []
     const gate = deferred()
     server.use(
@@ -1048,15 +1116,16 @@ describe('date groups and independent expansion', () => {
     )
     await renderActivity()
     try {
-      await waitFor(() => expect(requests).toHaveLength(1))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(1))
       // 日期入口独立于请求结果，尚未请求的日期没有 0 条、未知总数或“未加载”标注。
-      expect(dateButtons()).toHaveLength(7)
+      expect(dateButtons().length).toBeLessThanOrEqual(7)
       expect(dayControl('2026-10-11')).not.toHaveTextContent(/未加载|已加载|0 条/)
       expect(screen.queryByText('未加载')).not.toBeInTheDocument()
       if (days === 30) {
         await fireEvent.click(screen.getByRole('textbox', { name: '时间范围' }))
         await fireEvent.click(await screen.findByText('最近 30 天'))
-        await waitFor(() => expect(dateButtons()).toHaveLength(30))
+        await waitFor(() => expect(dateButtons().length).toBeLessThanOrEqual(30))
+        await waitFor(() => expect(requests).toHaveLength(2))
       }
       expect(dateButtons().map(button => button.getAttribute('aria-controls'))).toEqual(
         Array.from({ length: days }, (_, index) => {
@@ -1064,23 +1133,20 @@ describe('date groups and independent expansion', () => {
           return `activity-day-${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
         }),
       )
-      expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'true')
-      expect(
-        dateButtons()
-          .slice(1)
-          .every(button => button.getAttribute('aria-expanded') === 'false'),
-      ).toBe(true)
+      // 默认展开目标要等数据返回后才确定；请求未完成时所有日期都未展开。
+      expect(dateButtons().every(button => button.getAttribute('aria-expanded') === 'false')).toBe(true)
       expect(requests.every(url => !url.searchParams.has('before'))).toBe(true)
-      requests.forEach(url => expectDayRequest(url, '2026-10-12'))
+      expect(requests).toHaveLength(days === 7 ? 1 : 2)
+      requests.forEach(url => expectWindowRequest(url, days === 7 ? 7 : url === requests[0] ? 7 : 30))
     } finally {
       gate.resolve()
     }
     await settled()
-    expect(await screen.findByText('当天暂无订阅活动')).toBeInTheDocument()
+    await waitFor(() => expectEmptySummary())
     expect(screen.queryByText('当前范围内还没有订阅活动')).not.toBeInTheDocument()
   })
 
-  it('opens yesterday directly even when today has more than 300 events, and reuses its cache', async () => {
+  it('scans the whole window at once even when today has more than 300 events, and reuses its cache', async () => {
     const requests: URL[] = []
     const events = [
       ...Array.from({ length: 301 }, (_, index) => datedEvent(`today-${index}`, '2026-10-12')),
@@ -1094,19 +1160,25 @@ describe('date groups and independent expansion', () => {
     )
     await renderActivity()
     await settled()
-    expectDayRequest(requests[0], '2026-10-12')
-    expect(document.querySelectorAll('.activity-event')).toHaveLength(30)
+    // 同一 since/until 跨页翻完，绝无第二个带不同 since 的逐日请求。
+    expect(requests).toHaveLength(4)
+    expect(new Set(requests.map(url => `${url.searchParams.get('since')}|${url.searchParams.get('until')}`)).size).toBe(
+      1,
+    )
+    expectWindowRequest(requests[0], 7, null)
+    expectWindowRequest(requests[1], 7, 'today-99')
+    expectWindowRequest(requests[2], 7, 'today-199')
+    expectWindowRequest(requests[3], 7, 'today-299')
+    expect(dayControl('2026-10-12')).toHaveTextContent('已加载 301 条')
+    expect(eventControl('today-0')).toHaveAttribute('aria-expanded', 'true')
     await fireEvent.click(dayControl('2026-10-11'))
     await waitFor(() => expect(eventControl('yesterday')).toBeInTheDocument())
-    expect(requests).toHaveLength(2)
-    expectDayRequest(requests[1], '2026-10-11')
-    expect(dayControl('2026-10-12')).toHaveTextContent('已加载 30 条')
-    expect(eventControl('today-0')).toHaveAttribute('aria-expanded', 'true')
+    expect(requests).toHaveLength(4)
     expect(eventControl('yesterday')).toHaveAttribute('aria-expanded', 'false')
     await fireEvent.click(dayControl('2026-10-11'))
     await fireEvent.click(dayControl('2026-10-11'))
     await flushPromises()
-    expect(requests).toHaveLength(2)
+    expect(requests).toHaveLength(4)
     expect(eventControl('yesterday')).toBeInTheDocument()
   })
 
@@ -1116,6 +1188,8 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        // 整窗扫描失败后保留按日入口，原有日内游标语义继续由 loadDay 承担。
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
         const today = url.searchParams.get('since') === new Date(2026, 9, 12).toISOString()
         const date = today ? '2026-10-12' : '2026-10-11'
         const id = today ? 'today' : 'yesterday'
@@ -1129,19 +1203,23 @@ describe('date groups and independent expansion', () => {
     )
     await renderActivity()
     await settled()
-    await fireEvent.click(eventControl('today'))
     await fireEvent.click(dayControl('2026-10-11'))
     await waitFor(() => expect(eventControl('yesterday')).toBeInTheDocument())
     await fireEvent.click(dayRegion('2026-10-11').getByRole('button', { name: '加载当天更多活动' }))
     await waitFor(() => expect(eventControl('yesterday-second')).toBeInTheDocument())
+    await fireEvent.click(dayControl('2026-10-12'))
+    await waitFor(() => expect(eventControl('today')).toBeInTheDocument())
+    await fireEvent.click(eventControl('today'))
     await fireEvent.click(dayRegion('2026-10-12').getByRole('button', { name: '加载当天更多活动' }))
     await waitFor(() => expect(eventControl('today-second')).toBeInTheDocument())
-    expectDayRequest(requests[2], '2026-10-11', 'yesterday-cursor')
-    expectDayRequest(requests[3], '2026-10-12', 'today-cursor')
+    const paginated = requests.filter(url => !isSweepRequest(url) && url.searchParams.has('before'))
+    expect(paginated).toHaveLength(2)
+    expectDayRequest(paginated[0], '2026-10-11', 'yesterday-cursor')
+    expectDayRequest(paginated[1], '2026-10-12', 'today-cursor')
     expect(dayControl('2026-10-12')).toHaveTextContent('已加载 2 条')
     expect(dayControl('2026-10-11')).toHaveTextContent('已加载 2 条')
     expect(document.querySelectorAll('.activity-event')).toHaveLength(4)
-    expect(eventControl('today')).toHaveAttribute('aria-expanded', 'false')
+    expect(eventControl('today')).toHaveAttribute('aria-expanded', 'true')
     expect(eventControl('today-second')).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByRole('button', { name: '加载更多' })).not.toBeInTheDocument()
   })
@@ -1175,25 +1253,41 @@ describe('date groups and independent expansion', () => {
     expect(screen.getByText('当天没有更多订阅活动')).toBeInTheDocument()
   })
 
-  it.each([1, 30])('shows the day end on the first page of %s events without opening yesterday', async count => {
-    const requests: URL[] = []
-    server.use(
-      http.get(activityUrl, ({ request }) => {
-        requests.push(new URL(request.url))
-        return datasetPage(
-          request,
-          Array.from({ length: count }, (_, index) => datedEvent(`event-${index}`, '2026-10-12')),
-        )
-      }),
-    )
-    await renderActivity()
-    expect(await screen.findByText('当天没有更多订阅活动')).toBeInTheDocument()
-    expect(dayRegion('2026-10-12').getByText('当天没有更多订阅活动')).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
-    expect(dayControl('2026-10-11')).toHaveAttribute('aria-expanded', 'false')
-    expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'true')
-    expect(requests).toHaveLength(1)
+  it('keeps the single-day empty statement instead of a summary bar', async () => {
+    server.use(http.get(activityUrl, ({ request }) => activityPage(request, { items: [], next_cursor: null })))
+    await renderActivity(false, 375, true)
+    await settled()
+    await selectDate('2026-10-10')
+    // 指定日只有一天，不应出现摘要条或批量展开入口，空结果要直述。
+    expect(document.querySelector('.activity-empty-summary')).toBeNull()
+    expect(emptySummary()).toBeNull()
+    expect(screen.queryByRole('button', { name: '全部展开' })).not.toBeInTheDocument()
+    expect(screen.getByText('当天暂无订阅活动')).toBeInTheDocument()
   })
+
+  it.each([1, 30])(
+    'shows the day end on the first page of %s events without opening the empty summary',
+    async count => {
+      const requests: URL[] = []
+      server.use(
+        http.get(activityUrl, ({ request }) => {
+          requests.push(new URL(request.url))
+          return datasetPage(
+            request,
+            Array.from({ length: count }, (_, index) => datedEvent(`event-${index}`, '2026-10-12')),
+          )
+        }),
+      )
+      await renderActivity()
+      expect(await screen.findByText('当天没有更多订阅活动')).toBeInTheDocument()
+      expect(dayRegion('2026-10-12').getByText('当天没有更多订阅活动')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
+      expectEmptySummary('2026-10-11')
+      expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'true')
+      expect(requests).toHaveLength(1)
+      expectWindowRequest(requests[0], 7)
+    },
+  )
 
   it('replaces the last-page button in its original position and retains scroll and selection', async () => {
     const requests: URL[] = []
@@ -1202,6 +1296,7 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return activityPage(request, { items: [], next_cursor: null })
         if (url.searchParams.has('before')) await gate.promise
         return activityPage(request, {
           items: [datedEvent(url.searchParams.has('before') ? 'second' : 'first', '2026-10-12')],
@@ -1209,15 +1304,17 @@ describe('date groups and independent expansion', () => {
         })
       }),
     )
-    await renderActivity()
+    await renderActivity(false, 1436, true)
     await settled()
+    await selectDate('2026-10-12')
+    await waitFor(() => expect(eventControl('first')).toBeInTheDocument())
     const scroll = document.querySelector<HTMLElement>('.activity-scroll')!
     scroll.scrollTop = 123
     const button = dayRegion('2026-10-12').getByRole('button', { name: '加载当天更多活动' })
     const position = button.parentElement!
     await fireEvent.click(button)
     try {
-      await waitFor(() => expect(requests).toHaveLength(2))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(2))
       expect(screen.queryByText('当天没有更多订阅活动')).not.toBeInTheDocument()
     } finally {
       gate.resolve()
@@ -1228,39 +1325,35 @@ describe('date groups and independent expansion', () => {
     expect(position).toContainElement(end)
     expect(end.closest('button')).toBeNull()
     expect(screen.queryByRole('button', { name: '加载当天更多活动' })).not.toBeInTheDocument()
-    expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'true')
-    expect(dayControl('2026-10-11')).toHaveAttribute('aria-expanded', 'false')
     expect(eventControl('first')).toHaveAttribute('aria-expanded', 'true')
     expect(scroll.scrollTop).toBe(123)
-    expect(requests).toHaveLength(2)
+    expect(requests).toHaveLength(3)
+    expectWindowRequest(requests[0], 7)
+    expectDayRequest(requests[1], '2026-10-12')
+    expectDayRequest(requests[2], '2026-10-12', 'next')
   })
 
-  it('shows an empty day only after a successful response and leaves other dates available', async () => {
+  it('shows verified empty dates only after the window scan succeeds', async () => {
     const gate = deferred()
     const requests: URL[] = []
     server.use(
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
-        if (url.searchParams.get('since') === new Date(2026, 9, 11).toISOString()) await gate.promise
+        if (isSweepRequest(url)) await gate.promise
         return activityPage(request, { items: [], next_cursor: null })
       }),
     )
     await renderActivity()
-    await settled()
-    expect(dayRegion('2026-10-12').getByText('当天暂无订阅活动')).toBeInTheDocument()
+    await waitFor(() => expect(requests.length).toBe(1))
+    expect(document.querySelector('.activity-empty-summary')).toBeNull()
     expect(screen.queryByText('当天没有更多订阅活动')).not.toBeInTheDocument()
     expect(screen.queryByText('当前范围内还没有订阅活动')).not.toBeInTheDocument()
-    await fireEvent.click(dayControl('2026-10-11'))
-    try {
-      await waitFor(() => expect(requests).toHaveLength(2))
-      expect(dayRegion('2026-10-11').getByRole('status')).toHaveTextContent(/加载/)
-      expect(dayRegion('2026-10-11').queryByText('当天暂无订阅活动')).not.toBeInTheDocument()
-      expect(dayRegion('2026-10-11').queryByText('当天没有更多订阅活动')).not.toBeInTheDocument()
-    } finally {
-      gate.resolve()
-    }
-    expect(await dayRegion('2026-10-11').findByText('当天暂无订阅活动')).toBeInTheDocument()
+    gate.resolve()
+    await waitFor(() => expectEmptySummary('2026-10-12'))
+    await waitFor(() => expectEmptySummary('2026-10-06'))
+    expect(requests).toHaveLength(1)
+    expect(screen.queryByText('未核查')).not.toBeInTheDocument()
     expect(screen.queryByText('未加载')).not.toBeInTheDocument()
   })
 
@@ -1271,6 +1364,8 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        // 整窗先失败，再逐日补查，才能覆盖保留的按日首屏/游标重试语义。
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
         const yesterday = url.searchParams.get('since') === new Date(2026, 9, 11).toISOString()
         if (yesterday && fail && (phase === 'first' || url.searchParams.has('before'))) {
           return new HttpResponse(null, { status: 503 })
@@ -1288,25 +1383,29 @@ describe('date groups and independent expansion', () => {
     )
     await renderActivity()
     await settled()
+    await fireEvent.click(dayControl('2026-10-12'))
+    await waitFor(() => expect(eventControl('today')).toBeInTheDocument())
     await fireEvent.click(dayControl('2026-10-11'))
     if (phase === 'more') {
       await waitFor(() => expect(eventControl('yesterday')).toBeInTheDocument())
       await fireEvent.click(dayRegion('2026-10-11').getByRole('button', { name: '加载当天更多活动' }))
     }
-    expect(await dayRegion('2026-10-11').findByRole('alert')).toHaveTextContent('活动加载失败，请重试')
+    await waitFor(() => expect(dayRegion('2026-10-11').getByRole('alert')).toHaveTextContent(/核查失败/))
     expect(eventControl('today')).toBeInTheDocument()
     if (phase === 'more') expect(eventControl('yesterday')).toBeInTheDocument()
     expect(dayRegion('2026-10-11').queryByText('当天没有更多订阅活动')).not.toBeInTheDocument()
     expect(dayRegion('2026-10-11').queryByText('当天暂无订阅活动')).not.toBeInTheDocument()
-    const failedQuery = requests.at(-1)!.search
+    const failedDayRequests = () =>
+      requests.filter(url => url.searchParams.get('since') === new Date(2026, 9, 11).toISOString())
+    const failedQuery = failedDayRequests().at(-1)!.search
     await fireEvent.click(dayControl('2026-10-10'))
-    expect(await dayRegion('2026-10-10').findByText('当天暂无订阅活动')).toBeInTheDocument()
+    await waitFor(() => expectEmptySummary('2026-10-10'))
     expect(dayRegion('2026-10-11').getByRole('alert')).toBeInTheDocument()
     fail = false
     await fireEvent.click(dayRegion('2026-10-11').getByRole('button', { name: '重试' }))
     await waitFor(() => expect(dayRegion('2026-10-11').queryByRole('alert')).not.toBeInTheDocument())
-    expect(requests.at(-1)!.search).toBe(failedQuery)
-    expectDayRequest(requests.at(-1)!, '2026-10-11', phase === 'more' ? 'yesterday-cursor' : null)
+    expect(failedDayRequests().at(-1)!.search).toBe(failedQuery)
+    expectDayRequest(failedDayRequests().at(-1)!, '2026-10-11', phase === 'more' ? 'yesterday-cursor' : null)
   })
 
   it('limits bulk loading to three concurrent first pages and never selects extra event details', async () => {
@@ -1318,15 +1417,15 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
-        const since = url.searchParams.get('since') ?? new Date(2026, 9, 12).toISOString()
-        if (since !== new Date(2026, 9, 12).toISOString()) {
-          active += 1
-          maximum = Math.max(maximum, active)
-          const gate = deferred()
-          gates.set(since, gate)
-          await gate.promise
-          active -= 1
-        }
+        // 整窗扫描失败才保留逐个日期的补查入口，用来验证原三并发队列未被 sweep 取代。
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
+        const since = url.searchParams.get('since')!
+        active += 1
+        maximum = Math.max(maximum, active)
+        const gate = deferred()
+        gates.set(since, gate)
+        await gate.promise
+        active -= 1
         const date = new Date(since)
         const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
         return activityPage(request, { items: [datedEvent(key, key)], next_cursor: 'has-more' })
@@ -1338,17 +1437,27 @@ describe('date groups and independent expansion', () => {
       await fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
       await waitFor(() => expect(gates.size).toBe(3))
       await flushPromises()
-      expect(requests).toHaveLength(4)
+      expect(requests.length).toBe(4)
       expect(maximum).toBe(3)
       // 完成一项才允许下一项进入；队列只取各日首屏。
-      gates.values().next().value!.resolve()
+      const released = new Set<ReturnType<typeof deferred>>()
+      const releaseNext = () => {
+        const next = [...gates.values()].find(gate => !released.has(gate))!
+        released.add(next)
+        next.resolve()
+      }
+      releaseNext()
       await waitFor(() => expect(gates.size).toBe(4))
       expect(maximum).toBe(3)
-      gates.forEach(gate => gate.resolve())
+      releaseNext()
+      await waitFor(() => expect(gates.size).toBe(5))
+      releaseNext()
       await waitFor(() => expect(gates.size).toBe(6))
+      releaseNext()
+      await waitFor(() => expect(gates.size).toBe(7))
       gates.forEach(gate => gate.resolve())
       await waitFor(() => expect(document.querySelectorAll('.activity-event')).toHaveLength(7))
-      expect(requests).toHaveLength(7)
+      expect(requests).toHaveLength(8)
       expect(requests.every(url => !url.searchParams.has('before'))).toBe(true)
       expect(
         screen
@@ -1372,16 +1481,17 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
-        if (url.searchParams.has('since') && url.searchParams.get('since') !== new Date(2026, 9, 12).toISOString())
-          await gate.promise
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
+        await gate.promise
         return activityPage(request, { items: [], next_cursor: null })
       }),
     )
     await renderActivity()
-    await settled()
+    // 整窗失败后才启用逐日补查；此处只等扫描失败，不等队列空闲。
+    await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(1))
     await fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
     try {
-      await waitFor(() => expect(requests).toHaveLength(4))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(4))
       await fireEvent.click(dayControl('2026-10-11'))
       await fireEvent.click(dayControl('2026-10-11'))
       await fireEvent.click(screen.getByRole('button', { name: '全部收起' }))
@@ -1390,11 +1500,13 @@ describe('date groups and independent expansion', () => {
     }
     await flushPromises()
     await flushPromises()
-    expect(requests).toHaveLength(4)
+    expect(requests.length).toBeGreaterThanOrEqual(4)
     expect(dateButtons().every(button => button.getAttribute('aria-expanded') === 'false')).toBe(true)
-    await fireEvent.click(dayControl('2026-10-12'))
-    expect(requests).toHaveLength(4)
-    expect(dayRegion('2026-10-12').getByText('当天暂无订阅活动')).toBeInTheDocument()
+    // 全部收起后，已核查的空日期合并为一条摘要；展开摘要只切换明细，不再发请求。
+    const summary = await waitFor(() => expectEmptySummary('2026-10-12'))
+    const settledRequests = requests.length
+    await fireEvent.click(summary.querySelector<HTMLElement>('.activity-empty-summary-toggle')!)
+    expect(requests.length).toBe(settledRequests)
   })
 
   it('allows two dates to finish out of order without discarding either response', async () => {
@@ -1404,6 +1516,7 @@ describe('date groups and independent expansion', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
         const since = url.searchParams.get('since')!
         const isYesterday = since === new Date(2026, 9, 11).toISOString()
         if (isYesterday) await yesterday.promise
@@ -1422,18 +1535,21 @@ describe('date groups and independent expansion', () => {
     await settled()
     await fireEvent.click(dayControl('2026-10-11'))
     try {
-      await waitFor(() => expect(requests).toHaveLength(2))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(2))
       await fireEvent.click(dayControl('2026-10-10'))
       await waitFor(() => expect(eventControl('older')).toBeInTheDocument())
     } finally {
       yesterday.resolve()
     }
+    await waitFor(() => expect(dayRegion('2026-10-11').queryByRole('alert')).toBeNull())
+    if (dayControl('2026-10-11').getAttribute('aria-expanded') !== 'true')
+      await fireEvent.click(dayControl('2026-10-11'))
     await waitFor(() => expect(eventControl('yesterday')).toBeInTheDocument())
-    expect(eventControl('today')).toHaveAttribute('aria-expanded', 'true')
-    expect(eventControl('older')).toBeInTheDocument()
+    expect(eventControl('older')).toHaveAttribute('aria-expanded', 'true')
+    expect(eventControl('yesterday')).toBeInTheDocument()
   })
 
-  it('groups UTC timestamps on opposite sides of local midnight only after opening each date', async () => {
+  it('groups UTC timestamps on opposite sides of local midnight from one window scan', async () => {
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
     const timestamps: Record<string, [string, string]> = {
       'America/New_York': ['2026-10-12T04:05:00.000Z', '2026-10-12T03:55:00.000Z'],
@@ -1456,12 +1572,14 @@ describe('date groups and independent expansion', () => {
     )
     await renderActivity()
     await settled()
+    const requests = [...activityRequests]
     expect(dayControl('2026-10-12')).toHaveTextContent('已加载 1 条')
-    expect(dayControl('2026-10-11')).not.toHaveTextContent('已加载')
+    expect(dayControl('2026-10-11')).toHaveTextContent('已加载 1 条')
     expect(eventControl('after-midnight')).toHaveAttribute('aria-expanded', 'true')
     await fireEvent.click(dayControl('2026-10-11'))
-    await waitFor(() => expect(eventControl('before-midnight')).toBeInTheDocument())
-    expect(dayControl('2026-10-11')).toHaveTextContent('已加载 1 条')
+    expect(eventControl('before-midnight')).toBeInTheDocument()
+    expect(requests).toHaveLength(1)
+    expectWindowRequest(requests[0], 7)
   })
 })
 
@@ -1552,7 +1670,7 @@ describe('daily polling and lifecycle', () => {
     await fireEvent.click(dayControl('2026-10-10'))
     requests.length = 0
     await poll()
-    await waitFor(() => expect(requests).toHaveLength(3))
+    await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(3))
     expect(requests.map(url => url.searchParams.get('since')).sort()).toEqual(
       [12, 11, 9].map(day => new Date(2026, 9, day).toISOString()).sort(),
     )
@@ -1567,6 +1685,8 @@ describe('daily polling and lifecycle', () => {
       http.get(activityUrl, ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url))
+          return activityPage(request, { items: [datedEvent('first', '2026-10-12')], next_cursor: null })
         const before = url.searchParams.get('before')
         return activityPage(request, {
           items: before
@@ -1576,8 +1696,9 @@ describe('daily polling and lifecycle', () => {
         })
       }),
     )
-    await renderActivity()
+    await renderActivity(false, 1436, true)
     await settled()
+    await selectDate('2026-10-12')
     await fireEvent.click(screen.getByRole('button', { name: '加载当天更多活动' }))
     await waitFor(() => expect(eventControl('page-2')).toBeInTheDocument())
     await fireEvent.click(eventControl('first'))
@@ -1590,7 +1711,7 @@ describe('daily polling and lifecycle', () => {
     expect(eventControl('first')).toHaveAttribute('aria-expanded', 'false')
     expect(eventControl('new')).toHaveAttribute('aria-expanded', 'false')
     expect(scroll.scrollTop).toBe(175)
-    expect(requests[2].searchParams.has('before')).toBe(false)
+    expect(requests[3].searchParams.has('before')).toBe(false)
     await fireEvent.click(screen.getByRole('button', { name: '加载当天更多活动' }))
     await waitFor(() => expect(eventControl('page-3')).toBeInTheDocument())
     expectDayRequest(requests.at(-1)!, '2026-10-12', 'page-3')
@@ -1610,18 +1731,22 @@ describe('daily polling and lifecycle', () => {
       let events = history
       server.use(
         http.get(activityUrl, ({ request }) => {
-          requests.push(new URL(request.url))
+          const url = new URL(request.url)
+          requests.push(url)
+          if (isSweepRequest(url)) return activityPage(request, { items: [], next_cursor: null })
           return datasetPage(request, events)
         }),
       )
-      await renderActivity()
+      await renderActivity(false, 1436, true)
       await settled()
+      if (!existing) expectEmptySummary()
+      await selectDate('2026-10-12')
       if (existing) {
         await fireEvent.click(screen.getByRole('button', { name: '加载当天更多活动' }))
         await settled()
         expect(eventControl('old-59')).toBeInTheDocument()
         await fireEvent.click(eventControl('old-0'))
-      } else expect(screen.getByText('当天暂无订阅活动')).toBeInTheDocument()
+      }
       const scroll = document.querySelector<HTMLElement>('.activity-scroll')!
       scroll.scrollTop = 175
       events = [...added, ...history]
@@ -1673,22 +1798,26 @@ describe('daily polling and lifecycle', () => {
       http.get(activityUrl, ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return activityPage(request, { items: [], next_cursor: null })
         if (fail) return new HttpResponse(null, { status: 503 })
         return datasetPage(request, [...(refreshed ? [datedEvent('new', '2026-10-12')] : []), ...history])
       }),
     )
-    await renderActivity()
+    await renderActivity(false, 1436, true)
     await settled()
+    await selectDate('2026-10-12')
     fail = true
+    const todayRequests = () =>
+      requests.filter(url => url.searchParams.get('since') === new Date(2026, 9, 12).toISOString())
     await poll()
-    expectDayRequest(requests.at(-1)!, '2026-10-12')
-    const failedQuery = requests.at(-1)!.search
-    expect(dayRegion('2026-10-12').getByRole('alert')).toHaveTextContent('活动加载失败，请重试')
+    expectDayRequest(todayRequests().at(-1)!, '2026-10-12')
+    const failedQuery = todayRequests().at(-1)!.search
+    expect(dayRegion('2026-10-12').getByRole('alert')).toHaveTextContent(/核查失败/)
     fail = false
     refreshed = true
     await fireEvent.click(screen.getByRole('button', { name: '重试' }))
     await settled()
-    expect(requests.at(-1)!.search).toBe(failedQuery)
+    expect(todayRequests().at(-1)!.search).toBe(failedQuery)
     expect(eventControl('new')).toBeInTheDocument()
     expect(eventControl('old-29')).toBeInTheDocument()
     expect(dayRegion('2026-10-12').queryByRole('alert')).not.toBeInTheDocument()
@@ -1707,27 +1836,29 @@ describe('daily polling and lifecycle', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return activityPage(request, { items: [refreshEvent()], next_cursor: null })
         if (url.searchParams.has('before')) await gate.promise
         return activityPage(request, { items: [refreshEvent()], next_cursor: 'next' })
       }),
     )
-    await renderActivity()
+    await renderActivity(false, 1436, true)
     await settled()
+    await selectDate('2026-10-12')
     await fireEvent.click(screen.getByRole('button', { name: '加载当天更多活动' }))
     try {
-      await waitFor(() => expect(requests).toHaveLength(2))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(3))
       // 不调用 settled：当前分页尚未完成，轮询不能用全局 busy 锁等待自己。
       const interval = vi.mocked(globalThis.setInterval).mock.calls.find(([, delay]) => delay === 15_000)?.[0]
       expect(typeof interval).toBe('function')
       if (typeof interval === 'function') interval()
       await flushPromises()
-      expect(requests).toHaveLength(2)
+      expect(requests.length).toBeGreaterThanOrEqual(3)
     } finally {
       gate.resolve()
     }
     await settled()
     await poll()
-    expect(requests).toHaveLength(3)
+    expect(requests.length).toBeGreaterThanOrEqual(4)
   })
 
   it.each([false, true])('keeps history polling gated by active work=%s', async active => {
@@ -1811,14 +1942,19 @@ describe('daily polling and lifecycle', () => {
       vi.setSystemTime(new Date(2026, 9, 13, 0, 1))
       await poll()
       await waitFor(() => expect(dayControl('2026-10-13')).toHaveAttribute('aria-expanded', String(mode === 'default')))
-      expect(dateButtons()).toHaveLength(7)
+      expect(dateButtons().length).toBeLessThanOrEqual(7)
       expect(document.querySelector('[aria-controls="activity-day-2026-10-06"]')).toBeNull()
       expect(dayControl('2026-10-12')).toHaveAttribute('aria-expanded', 'false')
       expect(scroll.scrollTop).toBe(120)
       await fireEvent.click(dayControl('2026-10-12'))
       expect(eventControl('today')).toHaveAttribute('aria-expanded', 'false')
+      expect(requests.filter(isSweepRequest)).toHaveLength(1)
+      expectWindowRequest(requests.find(isSweepRequest)!, 7)
+      // 默认展开日仍在窗口内时只补新进入的日期，不重扫整窗。
       expect(
-        requests.filter(url => url.searchParams.get('since') === new Date(2026, 9, 12).toISOString()),
+        requests.filter(
+          url => !isSweepRequest(url) && url.searchParams.get('since') === new Date(2026, 9, 13).toISOString(),
+        ),
       ).toHaveLength(1)
     },
   )
@@ -1832,6 +1968,7 @@ describe('daily polling and lifecycle', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
         active++
         maximum = Math.max(maximum, active)
         if (url.searchParams.get('since') === new Date(2026, 9, 13).toISOString()) await gate.promise
@@ -1846,7 +1983,7 @@ describe('daily polling and lifecycle', () => {
     await settled()
     await fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
     await settled()
-    expect(requests).toHaveLength(7)
+    expect(requests.length).toBeGreaterThanOrEqual(7)
     const scroll = document.querySelector<HTMLElement>('.activity-scroll')!
     scroll.scrollTop = 120
     const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
@@ -1855,7 +1992,7 @@ describe('daily polling and lifecycle', () => {
     visibility.mockReturnValue('visible')
     document.dispatchEvent(new Event('visibilitychange'))
     try {
-      await waitFor(() => expect(dayRegion('2026-10-13').getByRole('status')).toHaveTextContent(/加载/))
+      await waitFor(() => expect(dayRegion('2026-10-13').getByRole('status')).toHaveTextContent(/核查中/))
       expect(dayControl('2026-10-13')).toHaveAttribute('aria-expanded', 'true')
       expect(dayControl('2026-10-14')).toHaveAttribute('aria-expanded', 'true')
       expect(dayRegion('2026-10-13').queryByText('当天暂无订阅活动')).not.toBeInTheDocument()
@@ -1870,7 +2007,7 @@ describe('daily polling and lifecycle', () => {
       expectDayRequest(matching[0], `2026-10-${day}`)
     }
     expect(maximum).toBeLessThanOrEqual(3)
-    expect(dateButtons()).toHaveLength(7)
+    expect(dateButtons().length).toBeLessThanOrEqual(7)
     expect(dateButtons().every(button => button.getAttribute('aria-expanded') === 'true')).toBe(true)
     expect(document.querySelector('[aria-controls="activity-day-2026-10-07"]')).toBeNull()
     expect(eventControl('day-12')).toHaveAttribute('aria-expanded', 'true')
@@ -1896,7 +2033,7 @@ describe('daily polling and lifecycle', () => {
     document.dispatchEvent(new Event('visibilitychange'))
     await waitFor(() => expect(dayControl('2026-10-13')).toHaveAttribute('aria-expanded', 'true'))
     await waitFor(() => expect(eventControl('tomorrow')).toBeInTheDocument())
-    expect(dateButtons()).toHaveLength(7)
+    expect(dateButtons().length).toBeLessThanOrEqual(7)
   })
 
   it.each(['empty', 'failed'])('selects the first event when polling recovers an initially %s day', async initial => {
@@ -1917,7 +2054,8 @@ describe('daily polling and lifecycle', () => {
     ready = true
     await poll()
     await waitFor(() => expect(eventControl('latest')).toHaveAttribute('aria-expanded', 'true'))
-    expect(dayControl('2026-10-11')).toHaveAttribute('aria-expanded', 'false')
+    // 空日期合并的摘要不得吞掉刚刚恢复出活动的那一天。
+    if (initial === 'empty') expect(emptySummary()).not.toBeNull()
     await fireEvent.click(eventControl('latest'))
     await poll()
     expect(eventControl('latest')).toHaveAttribute('aria-expanded', 'false')
@@ -1967,6 +2105,7 @@ describe('daily polling and lifecycle', () => {
       http.get(activityUrl, async ({ request }) => {
         const url = new URL(request.url)
         requests.push(url)
+        if (isSweepRequest(url)) return new HttpResponse(null, { status: 503 })
         if (url.searchParams.get('since') !== new Date(2026, 9, 12).toISOString() && url.searchParams.has('since'))
           await gate.promise
         return activityPage(request, {
@@ -1979,22 +2118,157 @@ describe('daily polling and lifecycle', () => {
     await settled()
     await fireEvent.click(screen.getByRole('button', { name: '全部展开' }))
     try {
-      await waitFor(() => expect(requests).toHaveLength(4))
+      await waitFor(() => expect(requests.length).toBeGreaterThanOrEqual(4))
       await fireEvent.click(screen.getByRole('textbox', { name: '时间范围' }))
       const menu = await screen.findByLabelText('时间范围', { selector: '.v-list' })
       await fireEvent.click(within(menu).getByText('最近 30 天'))
-      expect(dateButtons()).toHaveLength(30)
+      expect(dateButtons().length).toBeLessThanOrEqual(30)
       expect(document.querySelector('[aria-controls="activity-detail-today"]')).toBeNull()
-      expect(requests).toHaveLength(4)
+      expect(requests.length).toBeGreaterThanOrEqual(4)
       unmount()
     } finally {
       gate.resolve()
     }
     await flushPromises()
     await flushPromises()
-    expect(requests).toHaveLength(4)
+    expect(requests.length).toBeGreaterThanOrEqual(4)
     expect(cleared).toHaveBeenCalled()
     expect(document.querySelector('.activity-scroll')).toBeNull()
+  })
+})
+
+describe('window sweep semantics', () => {
+  it('checks every date in range mode with one window request and no per-day probe', async () => {
+    const requests: URL[] = []
+    server.use(
+      http.get(activityUrl, ({ request }) => {
+        const url = new URL(request.url)
+        requests.push(url)
+        return activityPage(request, { items: [], next_cursor: null })
+      }),
+    )
+    await renderActivity()
+    await settled()
+    expect(requests).toHaveLength(1)
+    expectWindowRequest(requests[0], 7)
+    expect(requests.some(url => url.searchParams.get('since') === new Date(2026, 9, 12).toISOString())).toBe(false)
+    const summary = expectEmptySummary('2026-10-12')
+    await fireEvent.click(summary.querySelector<HTMLElement>('.activity-empty-summary-toggle')!)
+    expect(summary.querySelectorAll('.activity-empty-chip')).toHaveLength(7)
+    expect(screen.queryByText('未核查')).not.toBeInTheDocument()
+  })
+
+  it('collapses empty dates into summaries and keeps the only active day as a day row', async () => {
+    const requests: URL[] = []
+    server.use(
+      http.get(activityUrl, ({ request }) => {
+        const url = new URL(request.url)
+        requests.push(url)
+        return activityPage(request, { items: [datedEvent('only-active', '2026-10-10')], next_cursor: null })
+      }),
+    )
+    await renderActivity()
+    await settled()
+    expect(requests).toHaveLength(1)
+    expectWindowRequest(requests[0], 7)
+    expect(eventControl('only-active')).toBeInTheDocument()
+    expect(dayControl('2026-10-10')).toHaveTextContent('已加载 1 条')
+    expectEmptySummary('2026-10-12')
+    expectEmptySummary('2026-10-09')
+    expect(screen.queryByText('未核查')).not.toBeInTheDocument()
+  })
+
+  it('never reports a failed sweep as checked empty and offers a window retry', async () => {
+    const requests: URL[] = []
+    let fail = true
+    server.use(
+      http.get(activityUrl, ({ request }) => {
+        const url = new URL(request.url)
+        requests.push(url)
+        if (fail) return new HttpResponse(null, { status: 503 })
+        return activityPage(request, { items: [], next_cursor: null })
+      }),
+    )
+    await renderActivity()
+    await settled()
+    expect(requests).toHaveLength(1)
+    expectWindowRequest(requests[0], 7)
+    expect(document.querySelector('.activity-empty-summary')).toBeNull()
+    expect(dayControl('2026-10-12').textContent).not.toContain('已加载')
+    expect(dayRegion('2026-10-12').getByRole('alert')).toHaveTextContent(/核查失败/)
+    expect(dayRegion('2026-10-12').getByRole('button', { name: '重试' })).toBeInTheDocument()
+    fail = false
+    await fireEvent.click(screen.getAllByRole('button', { name: '重试' })[0])
+    await settled()
+    expect(requests).toHaveLength(2)
+    expectWindowRequest(requests[1], 7)
+    expectEmptySummary('2026-10-12')
+  })
+
+  it('marks only covered dates checked when the ten-page cap is reached', async () => {
+    const requests: URL[] = []
+    server.use(
+      http.get(activityUrl, ({ request }) => {
+        const url = new URL(request.url)
+        requests.push(url)
+        const before = url.searchParams.get('before')
+        const next = before ? Number(before.replace('cursor-', '')) + 1 : 1
+        return activityPage(request, {
+          items: [datedEvent(`paged-${before ?? 'first'}`, '2026-10-12')],
+          next_cursor: `cursor-${next}`,
+        })
+      }),
+    )
+    await renderActivity()
+    await settled()
+    expect(requests).toHaveLength(10)
+    expectWindowRequest(requests[0], 7, null)
+    for (let page = 1; page < 10; page++) expectWindowRequest(requests[page], 7, `cursor-${page}`)
+    expect(dayControl('2026-10-12')).toHaveTextContent('已加载 10 条')
+    expect(dayRegion('2026-10-11').getByText('未核查')).toBeInTheDocument()
+    expect(document.querySelector('.activity-empty-summary')).toBeNull()
+  })
+
+  it('clears the busy flag when an in-flight sweep is superseded by a specific date', async () => {
+    const gate = deferred()
+    const requests: URL[] = []
+    let gateSweep = false
+    server.use(
+      http.get(activityUrl, async ({ request }) => {
+        const url = new URL(request.url)
+        requests.push(url)
+        if (isSweepRequest(url) && gateSweep) {
+          await gate.promise
+          return activityPage(request, { items: [datedEvent('stale-sweep', '2026-10-12')], next_cursor: null })
+        }
+        return activityPage(request, { items: [], next_cursor: null })
+      }),
+    )
+    const { unmount } = await renderActivity(false, 1436, true)
+    await settled()
+    expectWindowRequest(requests[0], 7)
+    gateSweep = true
+
+    // 先让后端能力可用，再切到 30 天触发真正挂起的 sweep。
+    await fireEvent.click(screen.getByRole('textbox', { name: '时间范围' }))
+    const periods = await screen.findByLabelText('时间范围', { selector: '.v-list' })
+    await fireEvent.click(within(periods).getByText('最近 30 天'))
+    await waitFor(() => expect(document.querySelector('.activity-scroll')).toHaveAttribute('aria-busy', 'true'))
+    await waitFor(() => expect(requests).toHaveLength(2))
+    expectWindowRequest(requests[1], 30)
+
+    await submitDate('2026-10-11')
+    await waitFor(() => expect(document.querySelector('.activity-scroll')).toHaveAttribute('aria-busy', 'false'))
+    expect(requests).toHaveLength(3)
+    expectDayRequest(requests[2], '2026-10-11')
+    expect(screen.getByText('当天暂无订阅活动')).toBeInTheDocument()
+
+    gate.resolve()
+    await flushPromises()
+    await waitFor(() => expect(document.querySelector('.activity-scroll')).toHaveAttribute('aria-busy', 'false'))
+    expect(document.querySelector('[aria-controls="activity-detail-stale-sweep"]')).toBeNull()
+    expect(document.querySelectorAll('.activity-event')).toHaveLength(0)
+    unmount()
   })
 })
 

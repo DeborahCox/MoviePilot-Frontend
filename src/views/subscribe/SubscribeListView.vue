@@ -40,6 +40,8 @@ const SUBSCRIBE_PAGE_SIZE = 24
 const MAX_REFRESH_PAGES = Math.floor(200 / SUBSCRIBE_PAGE_SIZE)
 const MAX_AUTO_FILL_PAGES = 12
 const KEYWORD_DEBOUNCE_MS = 220
+// 历史归档与批次状态无关，单独按固定间隔增量拉取，避免新完成项长期停留在旧快照。
+const HISTORY_REFRESH_INTERVAL_MS = 15_000
 
 // 国际化
 const { t } = useI18n()
@@ -110,6 +112,8 @@ const loadingMore = ref(false)
 const loadError = ref(false)
 let initialSubscriptionOpened = false
 let lastSubscriptionRequestAt = Number.NEGATIVE_INFINITY
+let lastHistoryRequestAt = Number.NEGATIVE_INFINITY
+
 let subscriptionRequest: Promise<void> | undefined
 let pendingSubscriptionRefreshContext: KeepAliveRefreshContext | undefined
 let requestGeneration = 0
@@ -122,8 +126,16 @@ const hasMore = ref(false)
 const infiniteScrollKey = ref(0)
 const seenIds = new Set<number>()
 
-// 数据列表
+// 数据列表（仅活跃订阅；历史记录单独存放，避免同名 id 混用）
 const dataList = ref<Subscribe[]>([])
+
+// 历史记录带本地来源标记，渲染时用复合 key 与活跃订阅隔离
+type SubscribeWithOrigin = Subscribe & { _fromHistory?: boolean }
+const historyList = ref<SubscribeWithOrigin[]>([])
+const historyPage = ref(1)
+const historyHasMore = ref(true)
+const historyLoading = ref(false)
+const HISTORY_PAGE_SIZE = 30
 
 // 最近批次用于展示聚合进度；订阅级状态仍由卡片各自渲染。
 const executionBatches = ref<SubscriptionBatchStatus[]>([])
@@ -286,7 +298,7 @@ async function loadSubscribeSourceDirectory() {
   const directory = emptySubscribeSourceDirectory()
   if (users.status === 'fulfilled') {
     for (const user of users.value ?? []) {
-      directory.users.set(user.name, { nickname: user.nickname, avatar: user.avatar })
+      directory.users.set(user.name, { nickname: user.nickname, avatar: user.avatar ?? undefined })
     }
   }
   if (plugins.status === 'fulfilled') {
@@ -350,7 +362,7 @@ const sortMode = computed({
 })
 const canDragSort = computed(() => sortMode.value && canSortContext.value)
 const shouldVirtualizeList = computed(() => !canDragSort.value)
-const subscribeGridMinItemWidth = computed(() => (display.xs.value ? 144 : 240))
+const subscribeGridMinItemWidth = computed(() => (display.xs.value ? 144 : 320))
 const subscribeGridEstimatedItemHeight = computed(() => (display.xs.value ? 190 : 300))
 const subscribeGridGap = computed(() => (display.xs.value ? 12 : 16))
 const scrollToIndex = computed(() => {
@@ -600,6 +612,81 @@ async function fillViewportSubscribes(generation: number) {
 }
 
 // 获取订阅列表；静默轮询刷新保持当前已加载窗口大小，显式查询从第 1 页开始并自动铺满首屏。
+
+// 历史记录独立加载：失败只影响历史区块，不覆盖活跃订阅列表。
+async function requestHistory({ reset = true } = {}) {
+  if (historyLoading.value || (!reset && !historyHasMore.value)) return
+  if (!props.type) return
+
+  historyLoading.value = true
+  lastHistoryRequestAt = Date.now()
+  if (reset) {
+    historyPage.value = 1
+    historyHasMore.value = true
+  }
+  try {
+    const pageData = await api.get<Subscribe[]>(`subscribe/history/${props.type}`, {
+      params: { page: historyPage.value, count: HISTORY_PAGE_SIZE },
+      feedback: 'silent',
+    })
+    const nextItems = pageData.map(item => ({ ...item, _fromHistory: true }))
+    if (reset) {
+      historyList.value = nextItems
+    } else {
+      const existing = new Set(historyList.value.map(item => item.id))
+      historyList.value = [...historyList.value, ...nextItems.filter(item => !existing.has(item.id))]
+    }
+    historyHasMore.value = pageData.length === HISTORY_PAGE_SIZE
+    historyPage.value++
+  } catch (error) {
+    if (isCancelledRequest(error)) return
+    console.error(error)
+    if (reset) historyList.value = []
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+function loadMoreHistory() {
+  void requestHistory({ reset: false })
+}
+
+/**
+ * 静默刷新只补充最新归档的历史条目，不重置分页状态。
+ * 后端按日期倒序返回第一页，新归档项会出现在列表头部；已加载的分页保持原样，
+ * 避免 2.5s 轮询 / 页面重新可见时把用户正在浏览的历史区块清空。
+ */
+async function refreshHistoryIncrement() {
+  if (historyLoading.value || !props.type) return
+  // 列表为空说明首次加载尚未拿到历史（或此前失败），交给完整加载处理。
+  if (historyList.value.length === 0) {
+    void requestHistory()
+    return
+  }
+
+  historyLoading.value = true
+  lastHistoryRequestAt = Date.now()
+  try {
+    const pageData = await api.get<Subscribe[]>(`subscribe/history/${props.type}`, {
+      params: { page: 1, count: HISTORY_PAGE_SIZE },
+      feedback: 'silent',
+    })
+    const existing = new Set(historyList.value.map(item => item.id))
+    const freshItems = pageData.filter(item => !existing.has(item.id)).map(item => ({ ...item, _fromHistory: true }))
+    if (freshItems.length > 0) {
+      // 新项放到最前面，历史卡片按归档时间倒序展示。
+      historyList.value = [...freshItems, ...historyList.value]
+    }
+    // 刻意不动 historyPage / historyHasMore：静默刷新不得影响「加载更多」状态。
+  } catch (error) {
+    if (isCancelledRequest(error)) return
+    console.error(error)
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+// 历史归档独立加载：批次状态使用独立错误边界，不参与列表成功判定。
 async function requestSubscriptions(context: KeepAliveRefreshContext = {}) {
   const showLoading = !context.silent || !isRefreshed.value
   const isInitialLoad = !isRefreshed.value
@@ -607,6 +694,13 @@ async function requestSubscriptions(context: KeepAliveRefreshContext = {}) {
   // 旧翻页请求已失效，其 finally 不再负责释放新一轮查询的加载状态。
   loadingMore.value = false
   lastSubscriptionRequestAt = Date.now()
+
+  // 首次/显式刷新完整重载历史；静默刷新只增量补充新归档项，不清掉已加载分页。
+  if (isInitialLoad || context.silent !== true) {
+    void requestHistory()
+  } else {
+    void refreshHistoryIncrement()
+  }
 
   try {
     if (showLoading) {
@@ -822,6 +916,15 @@ async function runExecutionPoll() {
     Date.now() - lastSubscriptionRequestAt >= ACTIVE_CARD_REFRESH_INTERVAL_MS
   if (!isUnmounted && props.active && !document.hidden && (batchChanged || cardRefreshDue)) {
     void fetchSubscriptions({ silent: true })
+  }
+  // 归档与批次无关：批次静默时仍按固定间隔补一次最新历史，不影响已加载分页。
+  if (
+    !isUnmounted &&
+    props.active &&
+    !document.hidden &&
+    Date.now() - lastHistoryRequestAt >= HISTORY_REFRESH_INTERVAL_MS
+  ) {
+    void refreshHistoryIncrement()
   }
   scheduleExecutionPoll()
 }
@@ -1272,6 +1375,7 @@ defineExpose({
           :batch-mode="isBatchMode"
           :selected="selectedSubscribesSet.has(element.id)"
           :sortable="true"
+          :show-subscriber="superUser"
           @remove="fetchData"
           @save="fetchData"
           @select="toggleSelectSubscribe(element.id)"
@@ -1296,6 +1400,7 @@ defineExpose({
           :batch-mode="isBatchMode"
           :selected="selectedSubscribesSet.has(item.id)"
           :sortable="false"
+          :show-subscriber="superUser"
           @remove="fetchData"
           @save="fetchData"
           @select="toggleSelectSubscribe(item.id)"
@@ -1309,4 +1414,38 @@ defineExpose({
     :error-title="errorTitle"
     :error-description="errorDescription"
   />
+
+  <!-- 已完成的历史：与活跃订阅上下并列，不参与批量选择与排序 -->
+  <template v-if="historyList.length > 0">
+    <div class="d-flex align-center ga-2 mt-8 mb-3 px-2">
+      <VIcon icon="mdi-history" size="18" color="success" />
+      <span class="text-subtitle-2 font-weight-medium">{{ t('subscribe.completedHistory') }}</span>
+      <span class="text-caption text-medium-emphasis">({{ historyList.length }})</span>
+      <VDivider class="flex-grow-1" />
+    </div>
+    <ProgressiveCardGrid
+      :items="historyList"
+      :get-item-key="item => (item._fromHistory ? 'h-' + item.id : String(item.id))"
+      :min-item-width="subscribeGridMinItemWidth"
+      :estimated-item-height="subscribeGridEstimatedItemHeight"
+      :gap="subscribeGridGap"
+      class="px-2"
+    >
+      <template #default="{ item }">
+        <SubscribeCard
+          :key="item._fromHistory ? 'h-' + item.id : item.id"
+          :media="item"
+          :is-history="true"
+          :show-subscriber="superUser"
+          @remove="fetchData"
+          @save="fetchData"
+        />
+      </template>
+    </ProgressiveCardGrid>
+    <div v-if="historyHasMore" class="d-flex justify-center mt-4">
+      <VBtn variant="tonal" size="small" :loading="historyLoading" @click="loadMoreHistory">
+        {{ t('common.loadMore') }}
+      </VBtn>
+    </div>
+  </template>
 </template>

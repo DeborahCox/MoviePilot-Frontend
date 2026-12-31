@@ -69,7 +69,8 @@ describe('DashboardSystemInfo', () => {
 
   it('checks updates through the structured endpoint and reports an available version', async () => {
     mocks.checkStatus.mockResolvedValue(updateStatus('available'))
-    await renderWithProviders(DashboardSystemInfo)
+    // fork 将「检查更新」按钮按 superUser 收敛，测试中显式授予管理员权限。
+    await renderWithProviders(DashboardSystemInfo, { initialState: { user: { superUser: true } } })
 
     await fireEvent.click(await screen.findByRole('button', { name: '检查更新' }))
 
@@ -79,7 +80,8 @@ describe('DashboardSystemInfo', () => {
 
   it('reports the up-to-date state without opening a second update surface', async () => {
     mocks.checkStatus.mockResolvedValue(updateStatus('idle'))
-    await renderWithProviders(DashboardSystemInfo)
+    // fork 将「检查更新」按钮按 superUser 收敛，测试中显式授予管理员权限。
+    await renderWithProviders(DashboardSystemInfo, { initialState: { user: { superUser: true } } })
 
     await fireEvent.click(await screen.findByRole('button', { name: '检查更新' }))
 
@@ -88,7 +90,8 @@ describe('DashboardSystemInfo', () => {
 
   it('reports a failed check and remains retryable', async () => {
     mocks.checkStatus.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(updateStatus('idle'))
-    await renderWithProviders(DashboardSystemInfo)
+    // fork 将「检查更新」按钮按 superUser 收敛，测试中显式授予管理员权限。
+    await renderWithProviders(DashboardSystemInfo, { initialState: { user: { superUser: true } } })
     const button = await screen.findByRole('button', { name: '检查更新' })
 
     await fireEvent.click(button)

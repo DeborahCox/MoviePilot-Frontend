@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import type { DownloaderConf, StorageOption } from '@/api/types'
+import api from '@/api'
+import type { DownloaderConf, StorageOption, User } from '@/api/types'
 import { listStorageOptions } from '@/api/storage'
 import { cloneDeep } from 'lodash-es'
 import { useToast } from 'vue-toastification'
 import { useI18n } from 'vue-i18n'
 import { useDisplay } from 'vuetify'
 import { useStorageOptions } from '@/composables/useStorageOptions'
+import { useConnectionTest } from '@/composables/useConnectionTest'
+import ConnectionTestPanel from '@/components/system/ConnectionTestPanel.vue'
 import { resolveStorageReference, splitStorageUri, storageReference } from '@/utils/storage'
 
 // 显示器宽度
@@ -41,6 +44,23 @@ const $toast = useToast()
 // 表单
 const downloaderForm = ref()
 
+const {
+  state: connectionState,
+  run: runConnectionTest,
+  reset: resetConnectionTest,
+} = useConnectionTest({
+  category: 'downloader',
+  snapshotOf: () => ({
+    type: downloaderInfo.value.type,
+    name: downloaderInfo.value.name,
+    config: { ...downloaderInfo.value.config },
+  }),
+  notify: result => {
+    if (result.connected) $toast.success(t('connection.testSuccess'))
+    else $toast.error(t('connection.testFailed'))
+  },
+})
+
 // 下载器详情弹窗
 const downloaderInfoDialog = computed({
   get: () => props.modelValue,
@@ -58,7 +78,25 @@ const downloaderInfo = ref<DownloaderConf>({
   enabled: false,
   config: {},
   path_mapping: [],
+  allowed_users: [],
 })
+
+// 允许的用户选项，item-title 显示昵称或用户名，item-value 使用用户名
+const userOptions = ref<{ title: string; value: string }[]>([])
+
+/** 加载用户列表，供“允许的用户”多选使用；无权限时静默失败。 */
+async function loadUserOptions() {
+  try {
+    const users = await api.get<User[]>('user/', { feedback: 'silent' })
+    userOptions.value = (users || []).map(user => ({
+      title: user.nickname || user.name,
+      value: user.name,
+    }))
+  } catch {
+    // 无权限时静默降级为“不限制用户”，避免打断下载器配置编辑。
+    userOptions.value = []
+  }
+}
 
 /** 单行存储 URI 与下载器路径，保留编辑前的类型或实例前缀。 */
 interface PathMappingRow {
@@ -154,6 +192,7 @@ function initializeDownloaderConfigDefaults() {
 
 /** 初始化下载器编辑表单数据。 */
 function initializeDownloaderInfo() {
+  resetConnectionTest()
   downloaderInfo.value = cloneDeep(props.downloader)
   initializeDownloaderConfigDefaults()
   pathMappingRows.value = (downloaderInfo.value.path_mapping || []).map(item => ({
@@ -205,8 +244,15 @@ function removePathMapping(index: number) {
   pathMappingRows.value.splice(index, 1)
 }
 
+watch(
+  () => [downloaderInfo.value.name, downloaderInfo.value.type, downloaderInfo.value.config],
+  () => resetConnectionTest(),
+  { deep: true },
+)
+
 onMounted(() => {
   initializeDownloaderInfo()
+  void loadUserOptions()
   void loadStorages()
 })
 
@@ -244,6 +290,25 @@ onBeforeUnmount(() => {
                 v-model="downloaderInfo.default"
                 :label="t('downloader.default')"
                 :disabled="!downloaderInfo.enabled"
+              />
+            </VCol>
+          </VRow>
+          <VRow>
+            <VCol cols="12">
+              <VAutocomplete
+                v-model="downloaderInfo.allowed_users"
+                :label="t('downloader.allowedUsers')"
+                :items="userOptions"
+                item-title="title"
+                item-value="value"
+                multiple
+                chips
+                closable-chips
+                clearable
+                density="compact"
+                :hint="t('downloader.allowedUsersHint')"
+                persistent-hint
+                prepend-inner-icon="mdi-account-multiple"
               />
             </VCol>
           </VRow>
@@ -566,8 +631,21 @@ onBeforeUnmount(() => {
           </VRow>
         </VForm>
       </VCardText>
+      <VCardText class="pt-0">
+        <ConnectionTestPanel :state="connectionState" />
+      </VCardText>
       <VCardActions class="app-dialog-actions">
         <VSpacer />
+        <VBtn
+          color="info"
+          variant="tonal"
+          @click="runConnectionTest"
+          :loading="connectionState.testing"
+          :disabled="connectionState.testing"
+          prepend-icon="mdi-lan-connect"
+        >
+          {{ t('connection.testButton') }}
+        </VBtn>
         <VBtn color="primary" variant="flat" @click="saveDownloaderInfo" prepend-icon="mdi-content-save" class="px-5">
           {{ t('common.save') }}
         </VBtn>

@@ -26,6 +26,9 @@ import {
 
 // 读取 package.json 获取版本号
 const packageJson = JSON.parse(readFileSync('./package.json', 'utf-8'))
+const appVersion = process.env.MOVIEPILOT_BUILD_VERSION || `v${packageJson.version}`
+if (process.env.MOVIEPILOT_BUILD_VERSION && !/^v\d+\.\d+\.\d+(?:-\d+)?$/.test(appVersion))
+  throw new Error(`Invalid build version: ${appVersion}`)
 const buildTime = new Date().getTime().toString()
 const pwaPrecache = createPwaPrecachePolicy()
 /** 测试进程不运行生产构建插件。 */
@@ -240,7 +243,7 @@ export default defineConfig(({ command, mode, isPreview }) => ({
       ? { __PLUGIN_ICON_REVISION__: JSON.stringify(getPluginIconRevision()) }
       : {}),
     'process.env': {},
-    '__APP_VERSION__': JSON.stringify(`v${packageJson.version}`),
+    '__APP_VERSION__': JSON.stringify(appVersion),
     '__BUILD_TIME__': JSON.stringify(buildTime),
     '__PWA_DEVELOPMENT__': JSON.stringify(isPwaDevelopmentEnabled(mode, process.env.npm_lifecycle_event)),
   },

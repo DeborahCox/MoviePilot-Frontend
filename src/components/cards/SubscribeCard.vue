@@ -2,6 +2,7 @@
 import { vNativeCardMenu, nativeCardAction, type NativeCardMenuBinding } from '@/native/card'
 import { useToast } from 'vue-toastification'
 import { useConfirm } from '@/composables/useConfirm'
+import { useSubscribeConfiguration } from '@/composables/useSubscribeConfiguration'
 import { formatDateDifference } from '@/@core/utils/formatters'
 import { formatSeasonLabel } from '@/@core/utils/season'
 import api from '@/api'
@@ -20,7 +21,7 @@ import { loadPosterTone, type PosterTone } from '@/utils/posterTone'
 import { buildMusicDetailRoute, formatMusicAudioSpecs, formatMusicBitrate } from '@/utils/music'
 import SubscribeExecutionDialog from '@/components/dialog/SubscribeExecutionDialog.vue'
 import SubscribeSourceMark from '@/components/misc/SubscribeSourceMark.vue'
-import type { SubscribeSource } from '@/utils/subscribeSource'
+import { resolveSubscriberLabel, type SubscribeSource } from '@/utils/subscribeSource'
 import {
   formatSubscriptionResumeTime,
   subscriptionExecutionLabel,
@@ -67,6 +68,16 @@ const props = defineProps({
     type: Object as PropType<SubscribeSource | null>,
     default: null,
   },
+  // 仅管理员为 true：展示订阅者与订阅时间，普通用户保持原有卡片
+  showSubscriber: {
+    type: Boolean,
+    default: false,
+  },
+  // 历史订阅：ID 与活跃订阅无关，只提供重新订阅与删除记录
+  isHistory: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 // 从 provide 中获取全局设置
@@ -100,6 +111,18 @@ const subscribeState = ref<string>(props.media?.state ?? 'P')
 
 // 上一次更新时间
 const lastUpdateText = computed(() => (props.media?.last_update ? formatDateDifference(props.media.last_update) : ''))
+
+// 历史订阅的 date 是完成时间；活跃订阅仍用 last_update 展示最近更新。
+const historyCompletedText = computed(() =>
+  props.isHistory && props.media?.date ? formatDateDifference(props.media.date) : '',
+)
+
+// 管理员可见：订阅者与订阅时间；账号来源有昵称时优先展示昵称。
+const subscriberLabel = computed(() => resolveSubscriberLabel(props.media?.username, props.source))
+const subscribedAtText = computed(() => (props.media?.date ? formatDateDifference(props.media.date) : ''))
+const showSubscriberLine = computed(() => props.showSubscriber && !!(subscriberLabel.value || subscribedAtText.value))
+// 配置方案与编辑弹窗共用同一套映射规则，仅管理员可见。
+const configurationText = useSubscribeConfiguration(() => props.media)
 
 // 用户主动搜索的状态承担短暂反馈，后台自动检查不覆盖卡片长期进度。
 const visibleExecutionStatus = ref<Subscribe['execution_status'] | null>(null)
@@ -180,7 +203,9 @@ const executionStateDisplay = computed(() => {
 })
 
 // 批量选择和排序模式保留整卡原有操作，不让执行详情抢占点击。
-const canOpenExecutionDetails = computed(() => !!executionStateDisplay.value && !props.batchMode && !props.sortable)
+const canOpenExecutionDetails = computed(
+  () => !!executionStateDisplay.value && !props.batchMode && !props.sortable && !props.isHistory,
+)
 
 /** 从鼠标、触屏或键盘打开执行详情，阻止同时触发订阅编辑。 */
 function openExecutionDetails(event: Event) {
@@ -207,6 +232,8 @@ const isMusicAlbumSubscribe = computed(() => {
 
 // 电视剧和专辑共用卡片进度展示，但两者的完成事实分别由后端派生。
 const hasSubscribeProgress = computed(() => {
+  // 历史记录没有进行中的进度，旧字段即使有值也不再展示。
+  if (props.isHistory) return false
   const totalEpisode = props.media?.total_episode || 0
   return totalEpisode > 0 || isMusicAlbumSubscribe.value
 })
@@ -225,6 +252,7 @@ const hasBestVersion = computed(() => isEnabledFlag(props.media?.best_version))
 const isBestVersion = computed(() => hasBestVersion.value && isTvSubscribe(props.media))
 
 const rightBottomStateDisplay = computed(() => {
+  if (props.isHistory) return null
   if (executionStateDisplay.value) {
     return executionStateDisplay.value
   }
@@ -256,7 +284,7 @@ const compactStateDisplay = computed(() => {
 
 // 洗版徽标：共用 mdi-quality-high 图标，分集 / 全集 由 full 标记区分背景
 const bestVersionBadge = computed(() => {
-  if (!hasBestVersion.value) return null
+  if (props.isHistory || !hasBestVersion.value) return null
   return {
     icon: 'mdi-quality-high',
     full: isEnabledFlag(props.media?.best_version_full),
@@ -295,7 +323,7 @@ const subscribeProgressText = computed(() => {
 
 // 音乐订阅始终展示实体类型；旧数据缺少 music_type 时按既有单曲语义兼容。
 const musicSubscribeMeta = computed(() => {
-  if (props.media?.type !== '音乐') return null
+  if (props.isHistory || props.media?.type !== '音乐') return null
   const currentSpecs = formatMusicAudioSpecs({
     audio_format: props.media.current_audio_format,
     bit_depth: props.media.current_bit_depth,
@@ -352,7 +380,7 @@ const isCompactNumericProgress = computed(() => !executionStateDisplay.value && 
 
 // 手机底座右侧辅助元信息：有进度展示百分比，无进度且非音乐展示年份，平衡原生隐藏三点菜单后的留白。
 const mobileTrailingMetaText = computed(() => {
-  if (executionStateDisplay.value) return ''
+  if (props.isHistory || executionStateDisplay.value) return ''
   if (hasSubscribeProgress.value) return `${getPercentage()}%`
   if (musicSubscribeMeta.value) return ''
   return props.media?.year ? String(props.media.year).trim() : ''
@@ -419,6 +447,79 @@ async function removeSubscribe() {
     await api.delete(`subscribe/${props.media?.id}`, { feedback: 'silent' })
     // 通知父组件刷新
     emit('remove')
+  } catch (e) {
+    $toast.error(t('subscribe.requestFailed'))
+    console.log(e)
+  }
+}
+
+// POST subscribe/ 的写入白名单，只保留用户可配置项。
+// 历史的 id/date/last_update/state/execution_status/completed_* 等属于后端写入黑名单
+// （app/schemas/subscribe.py: PUBLIC_WRITE_EXCLUDED_FIELDS），_fromHistory 则是本页本地标记；
+// 原样回传会触发 422 或用历史 id 撞活跃订阅唯一键。
+const RESUBSCRIBE_WRITABLE_FIELDS: (keyof Subscribe)[] = [
+  'name',
+  'year',
+  'type',
+  'keyword',
+  'media_source',
+  'media_id',
+  'music_type',
+  'season',
+  'search_interval',
+  'filter',
+  'include',
+  'exclude',
+  'quality',
+  'resolution',
+  'effect',
+  'audio_quality',
+  'audio_format',
+  'min_bitrate',
+  'min_bit_depth',
+  'min_sample_rate',
+  'total_tracks',
+  'total_episode',
+  'start_episode',
+  'save_path',
+  'sites',
+  'downloader',
+  'best_version',
+  'best_version_full',
+  'search_imdbid',
+  'custom_words',
+  'media_category',
+  'filter_groups',
+  'episode_group',
+]
+
+function buildResubscribePayload(source: Subscribe): Record<string, unknown> {
+  const payload: Record<string, unknown> = {}
+  for (const field of RESUBSCRIBE_WRITABLE_FIELDS) {
+    if (source[field] !== undefined) payload[field] = source[field]
+  }
+  return payload
+}
+
+// 重新订阅：历史记录没有可用的活跃 ID，只回传可配置字段供后端重新创建。
+async function reSubscribeHistory() {
+  if (!props.media) return
+  try {
+    await api.post('subscribe/', buildResubscribePayload(props.media), { feedback: 'silent' })
+    $toast.success(t('subscribe.addSuccess', { name: props.media.name }))
+    emit('save')
+  } catch (e) {
+    $toast.error(t('subscribe.requestFailed'))
+    console.log(e)
+  }
+}
+
+// 删除历史记录：只走历史端点，绝不触碰同号的活跃订阅。
+async function deleteHistoryRecord() {
+  if (!props.media?.id) return
+  try {
+    await api.delete(`subscribe/history/${props.media.id}`, { feedback: 'silent' })
+    emit('save')
   } catch (e) {
     $toast.error(t('subscribe.requestFailed'))
     console.log(e)
@@ -508,7 +609,10 @@ async function shareSubscribe() {
 async function editSubscribeDialog() {
   openSharedDialog(
     SubscribeEditDialog,
-    { subid: props.media?.id },
+    {
+      subid: props.media?.id,
+      ...(props.showSubscriber ? { showSubscriber: true, subscriberSource: props.source } : {}),
+    },
     {
       remove: onSubscribeEditRemove,
       save: onSubscribeEditSave,
@@ -556,6 +660,12 @@ function viewSubscribeLogs() {
   openSharedDialog(SubscribeActivityDialog, { subscription: props.media }, {}, { closeOn: ['close'] })
 }
 
+/** 历史订阅 ID 与活跃订阅无关，必须显式标记 history 才能按历史记录查询活动。 */
+function viewHistoryActivity() {
+  if (!props.media?.id) return
+  openSharedDialog(SubscribeActivityDialog, { subscription: props.media, history: true }, {}, { closeOn: ['close'] })
+}
+
 /** 活动订阅的复核在共享弹窗中完成。 */
 function reviewOwnership() {
   if (!props.media?.ownership_revision) return
@@ -566,7 +676,7 @@ function reviewOwnership() {
   )
 }
 
-const dropdownItems = computed(() => [
+const activeDropdownItems = computed(() => [
   {
     title: t('subscriptionOwnership.title'),
     value: 13,
@@ -653,9 +763,43 @@ const dropdownItems = computed(() => [
   },
 ])
 
+// 历史记录只提供订阅活动、重新订阅与删除记录；其他活跃订阅操作都可能误操作同号订阅。
+const historyDropdownItems = computed(() => [
+  {
+    title: t('subscriptionActivity.title'),
+    value: 3,
+    show: true,
+    props: {
+      prependIcon: 'mdi-text-box-search-outline',
+      click: viewHistoryActivity,
+    },
+  },
+  {
+    title: t('subscribe.resubscribe'),
+    value: 1,
+    show: true,
+    props: {
+      prependIcon: 'mdi-redo',
+      click: reSubscribeHistory,
+    },
+  },
+  {
+    title: t('subscribe.deleteHistory'),
+    value: 2,
+    show: true,
+    props: {
+      prependIcon: 'mdi-delete',
+      color: 'error',
+      click: deleteHistoryRecord,
+    },
+  },
+])
+
+const dropdownItems = computed(() => (props.isHistory ? historyDropdownItems.value : activeDropdownItems.value))
+
 /** 桌面和移动菜单共享同一订阅来源；批量选择或排序时不触发原生操作。 */
 const nativeCardMenu = computed<NativeCardMenuBinding>(() => ({
-  key: props.media?.id,
+  key: props.isHistory ? `h-${props.media?.id}` : props.media?.id,
   title: props.media?.name,
   available: () => !props.sortable && !props.batchMode,
   items: () =>
@@ -674,6 +818,8 @@ const nativeCardMenu = computed<NativeCardMenuBinding>(() => ({
 watch(
   () => props.media?.page_open,
   newOpenState => {
+    // 历史记录的 page_open 可能是残留值，不能用历史 id 打开活跃订阅编辑框。
+    if (props.isHistory) return
     if (newOpenState) editSubscribeDialog()
   },
   { immediate: true },
@@ -793,17 +939,22 @@ function onSubscribeEditRemove() {
 
 // 处理卡片点击事件
 function handleCardClick() {
-  if (props.sortable) {
+  if (props.sortable) return
+
+  if (props.batchMode) {
+    // 批量模式下触发选择事件，优先于历史卡片的活动入口。
+    emit('select')
     return
   }
 
-  if (props.batchMode) {
-    // 批量模式下触发选择事件
-    emit('select')
-  } else {
-    // 非批量模式下打开编辑弹窗
-    editSubscribeDialog()
+  if (props.isHistory) {
+    // 历史卡片不可编辑，点击直接查看订阅活动。
+    viewHistoryActivity()
+    return
   }
+
+  // 非批量模式下打开编辑弹窗
+  editSubscribeDialog()
 }
 </script>
 
@@ -823,7 +974,7 @@ function handleCardClick() {
           >
             <VCard
               v-native-card-menu="nativeCardMenu"
-              :key="props.media?.id"
+              :key="props.isHistory ? `h-${props.media?.id}` : props.media?.id"
               :data-glass-optical-mode="glassOpticalMode"
               class="subscribe-card flex flex-col h-full overflow-hidden"
               :class="{
@@ -837,7 +988,7 @@ function handleCardClick() {
               :style="display.smAndUp.value ? desktopToneStyle : undefined"
               min-height="150"
               @click="handleCardClick"
-              :ripple="display.smAndUp.value && !props.batchMode && !props.sortable"
+              :ripple="display.smAndUp.value && !props.batchMode && !props.sortable && !props.isHistory"
             >
               <div
                 v-if="bestVersionBadge && imageLoaded && display.smAndUp.value"
@@ -845,6 +996,10 @@ function handleCardClick() {
                 :class="{ 'best-version-badge-full': bestVersionBadge.full }"
               >
                 <VIcon :icon="bestVersionBadge.icon" color="white" size="16" />
+              </div>
+              <!-- 历史完成角标与洗版徽标互斥，固定在同一左上角位置 -->
+              <div v-if="props.isHistory" class="history-complete-badge" :aria-label="t('subscribe.completedHistory')">
+                <VIcon icon="mdi-check" color="white" size="16" />
               </div>
               <div v-if="!props.sortable && display.smAndUp.value" class="me-n3 absolute top-1 right-4">
                 <IconBtn data-native-card-menu-trigger :aria-label="t('nav.more')" @click.stop>
@@ -911,7 +1066,10 @@ function handleCardClick() {
                   />
                   <div class="subscribe-card-mobile-image-scrim subscribe-card-background"></div>
 
-                  <div v-if="props.source || lastUpdateText" class="subscribe-card-mobile-image-meta">
+                  <div
+                    v-if="props.source || lastUpdateText || historyCompletedText"
+                    class="subscribe-card-mobile-image-meta"
+                  >
                     <!-- 来源只放头像徽标在左上角，与右上角更新时间胶囊对称 -->
                     <SubscribeSourceMark
                       v-if="props.source"
@@ -919,7 +1077,14 @@ function handleCardClick() {
                       class="subscribe-card-mobile-image-meta__item subscribe-card-mobile-image-meta__source"
                     />
                     <div
-                      v-if="lastUpdateText"
+                      v-if="historyCompletedText"
+                      class="subscribe-card-mobile-image-meta__item subscribe-card-mobile-image-meta__updated"
+                    >
+                      <VIcon icon="mdi-check-circle" color="success" size="11" />
+                      <span>{{ historyCompletedText }}</span>
+                    </div>
+                    <div
+                      v-else-if="lastUpdateText"
                       class="subscribe-card-mobile-image-meta__item subscribe-card-mobile-image-meta__updated"
                     >
                       <VIcon icon="mdi-download" size="11" />
@@ -942,8 +1107,28 @@ function handleCardClick() {
 
                 <div class="subscribe-card-mobile-body">
                   <div class="subscribe-card-mobile-footer">
+                    <div
+                      v-if="showSubscriberLine"
+                      class="subscribe-card-subscriber-mobile d-flex align-center text-xs text-medium-emphasis"
+                    >
+                      <VIcon icon="mdi-account" size="11" class="flex-shrink-0 me-1" />
+                      <span class="min-w-0 truncate">{{ subscriberLabel }}</span>
+                      <span v-if="subscribedAtText" class="flex-shrink-0 ms-2">· {{ subscribedAtText }}</span>
+                    </div>
+                    <div
+                      v-if="showSubscriber"
+                      class="subscribe-card-configuration-mobile d-flex align-center text-xs text-medium-emphasis"
+                    >
+                      <VIcon icon="mdi-tune" size="11" class="flex-shrink-0 me-1" />
+                      <span class="min-w-0 truncate">{{ configurationText }}</span>
+                    </div>
                     <div class="subscribe-card-mobile-meta">
+                      <div v-if="props.isHistory" class="subscribe-card-mobile-state text-start text-medium-emphasis">
+                        <VIcon icon="mdi-check-circle" color="success" size="13" class="me-1" />
+                        <span>{{ historyCompletedText }}</span>
+                      </div>
                       <component
+                        v-else
                         :is="canOpenExecutionDetails ? 'button' : 'div'"
                         :type="canOpenExecutionDetails ? 'button' : undefined"
                         class="subscribe-card-mobile-state text-start"
@@ -970,7 +1155,10 @@ function handleCardClick() {
                         </span>
                       </component>
 
-                      <span v-if="mobileTrailingMetaText" class="subscribe-card-mobile-trailing-meta">
+                      <span
+                        v-if="!props.isHistory && mobileTrailingMetaText"
+                        class="subscribe-card-mobile-trailing-meta"
+                      >
                         {{ mobileTrailingMetaText }}
                       </span>
 
@@ -1018,7 +1206,10 @@ function handleCardClick() {
               </template>
 
               <div v-else>
-                <VCardText class="subscribe-card-desktop-text flex flex-1 items-center pt-3 pb-9">
+                <VCardText
+                  class="subscribe-card-desktop-text flex flex-1 items-center pt-3"
+                  :class="showSubscriber || showSubscriberLine ? 'pb-14' : 'pb-9'"
+                >
                   <!-- 海报外包一层定位容器：海报本身裁切圆角，来源徽标需要越出海报右下角 -->
                   <div v-if="showDesktopPoster" class="subscribe-card-poster-frame relative w-12 flex-shrink-0">
                     <div
@@ -1048,66 +1239,84 @@ function handleCardClick() {
                     </div>
                   </div>
                 </VCardText>
-                <!-- 底部单行：左侧进度或音乐规格，右侧执行状态、暂停/待定或更新时间 -->
+                <!-- 底部：主行保留进度与状态，管理员额外展示一行订阅者信息 -->
                 <VCardText
-                  class="subscribe-card-desktop-text subscribe-card-footer absolute inset-x-0 bottom-1 z-10 flex min-w-0 align-center px-3 py-2"
+                  class="subscribe-card-desktop-text subscribe-card-footer absolute inset-x-0 bottom-1 z-10 min-w-0 px-3 py-2"
                 >
-                  <div class="flex flex-1 min-w-0 align-center">
-                    <VIcon
-                      v-if="hasSubscribeProgress && props.sortable"
-                      icon="mdi-progress-download"
-                      size="small"
-                      color="white"
-                      class="me-1"
-                    />
-                    <IconBtn
-                      v-else-if="hasSubscribeProgress"
-                      size="small"
-                      v-bind="props"
-                      icon="mdi-progress-download"
-                      color="white"
-                    />
-                    <!-- 电视剧按集数、专辑按曲目数展示持续进度；无总数的旧专辑仍走实体元数据。 -->
-                    <div v-if="hasSubscribeProgress" class="flex-shrink-0 text-subtitle-2 me-2 text-white">
-                      {{ subscribeProgressText }}
-                      <VTooltip v-if="subscribeProgressTooltip" activator="parent" location="top">
-                        {{ subscribeProgressTooltip }}
-                      </VTooltip>
+                  <div class="d-flex align-center min-w-0">
+                    <div class="flex flex-1 min-w-0 align-center">
+                      <VIcon
+                        v-if="hasSubscribeProgress && props.sortable"
+                        icon="mdi-progress-download"
+                        size="small"
+                        color="white"
+                        class="me-1"
+                      />
+                      <IconBtn
+                        v-else-if="hasSubscribeProgress"
+                        size="small"
+                        v-bind="props"
+                        icon="mdi-progress-download"
+                        color="white"
+                      />
+                      <!-- 电视剧按集数、专辑按曲目数展示持续进度；无总数的旧专辑仍走实体元数据。 -->
+                      <div v-if="hasSubscribeProgress" class="flex-shrink-0 text-subtitle-2 me-2 text-white">
+                        {{ subscribeProgressText }}
+                        <VTooltip v-if="subscribeProgressTooltip" activator="parent" location="top">
+                          {{ subscribeProgressTooltip }}
+                        </VTooltip>
+                      </div>
+                      <!-- 音乐规格可能很长，与右侧状态同行时截断，完整内容放在 title 中 -->
+                      <div
+                        v-if="musicSubscribeMeta"
+                        class="flex min-w-0 align-center text-subtitle-2 me-2 text-white"
+                        :title="musicSubscribeMeta.text"
+                      >
+                        <VIcon :icon="musicSubscribeMeta.icon" size="small" class="flex-shrink-0 me-1" />
+                        <span class="min-w-0 truncate">{{ musicSubscribeMeta.text }}</span>
+                      </div>
                     </div>
-                    <!-- 音乐规格可能很长，与右侧状态同行时截断，完整内容放在 title 中 -->
-                    <div
-                      v-if="musicSubscribeMeta"
-                      class="flex min-w-0 align-center text-subtitle-2 me-2 text-white"
-                      :title="musicSubscribeMeta.text"
+                    <!-- 右侧元数据：执行中 / 暂停 / 待定时替换"x 天前"为状态文案 -->
+                    <component
+                      :is="canOpenExecutionDetails ? 'button' : 'div'"
+                      v-if="rightBottomStateDisplay"
+                      :type="canOpenExecutionDetails ? 'button' : undefined"
+                      class="subscribe-card-footer-meta d-flex flex-shrink-0 align-center text-xs"
+                      :style="
+                        executionStateDisplay
+                          ? { color: `rgb(var(--v-theme-${executionStateDisplay.color}))` }
+                          : undefined
+                      "
+                      :title="rightBottomStateDisplay.label"
+                      :aria-label="canOpenExecutionDetails ? t('subscribe.execution.details') : undefined"
+                      @click="openExecutionDetails"
                     >
-                      <VIcon :icon="musicSubscribeMeta.icon" size="small" class="flex-shrink-0 me-1" />
-                      <span class="min-w-0 truncate">{{ musicSubscribeMeta.text }}</span>
+                      <VIcon :icon="rightBottomStateDisplay.icon" class="me-1" />
+                      {{ rightBottomStateDisplay.label }}
+                    </component>
+                    <div
+                      v-else-if="lastUpdateText"
+                      class="subscribe-card-footer-meta d-flex flex-shrink-0 align-center text-xs"
+                    >
+                      <VIcon icon="mdi-download" class="me-1" />
+                      {{ lastUpdateText }}
+                    </div>
+                    <div
+                      v-else-if="historyCompletedText"
+                      class="subscribe-card-footer-meta d-flex flex-shrink-0 align-center text-xs"
+                    >
+                      <VIcon icon="mdi-check-circle" color="success" class="me-1" />
+                      {{ historyCompletedText }}
                     </div>
                   </div>
-                  <!-- 右侧元数据：执行中 / 暂停 / 待定时替换"x 天前"为状态文案 -->
-                  <component
-                    :is="canOpenExecutionDetails ? 'button' : 'div'"
-                    v-if="rightBottomStateDisplay"
-                    :type="canOpenExecutionDetails ? 'button' : undefined"
-                    class="subscribe-card-footer-meta d-flex flex-shrink-0 align-center text-xs"
-                    :style="
-                      executionStateDisplay
-                        ? { color: `rgb(var(--v-theme-${executionStateDisplay.color}))` }
-                        : undefined
-                    "
-                    :title="rightBottomStateDisplay.label"
-                    :aria-label="canOpenExecutionDetails ? t('subscribe.execution.details') : undefined"
-                    @click="openExecutionDetails"
-                  >
-                    <VIcon :icon="rightBottomStateDisplay.icon" class="me-1" />
-                    {{ rightBottomStateDisplay.label }}
-                  </component>
-                  <div
-                    v-else-if="lastUpdateText"
-                    class="subscribe-card-footer-meta d-flex flex-shrink-0 align-center text-xs"
-                  >
-                    <VIcon icon="mdi-download" class="me-1" />
-                    {{ lastUpdateText }}
+                  <div v-if="showSubscriberLine" class="subscribe-card-subscriber d-flex align-center text-xs mt-1">
+                    <VIcon icon="mdi-account" size="12" class="flex-shrink-0 me-1" />
+                    <span class="min-w-0 truncate">{{ subscriberLabel }}</span>
+                    <span v-if="subscribedAtText" class="flex-shrink-0 ms-2">· {{ subscribedAtText }}</span>
+                  </div>
+                  <div v-if="showSubscriber" class="subscribe-card-configuration d-flex align-center text-xs mt-1">
+                    <VIcon icon="mdi-tune" size="12" class="flex-shrink-0 me-1" />
+                    <span class="min-w-0 truncate">{{ configurationText }}</span>
                   </div>
                 </VCardText>
                 <div class="w-full absolute bottom-0">
@@ -1116,7 +1325,7 @@ function handleCardClick() {
                   形成两段语义；其余订阅维持原有单段进度条
                 -->
                   <VProgressLinear
-                    v-if="isBestVersion && getBufferPercentage() > 0"
+                    v-if="!props.isHistory && isBestVersion && getBufferPercentage() > 0"
                     :model-value="getPercentage()"
                     :buffer-value="getBufferPercentage()"
                     bg-color="success"
@@ -1126,7 +1335,7 @@ function handleCardClick() {
                     buffer-opacity="0.55"
                   />
                   <VProgressLinear
-                    v-else-if="getPercentage() > 0"
+                    v-else-if="!props.isHistory && getPercentage() > 0"
                     :model-value="getPercentage()"
                     bg-color="success"
                     color="success"
@@ -1571,6 +1780,17 @@ button.subscribe-card-mobile-state:active {
   white-space: nowrap;
 }
 
+/* 桌面订阅者行：位于深色压暗层上，半透明白与上方状态行拉开层级。 */
+.subscribe-card-subscriber {
+  color: rgba(255, 255, 255, 72%);
+  line-height: 1.2;
+}
+
+/* 移动端 dock 为浅色底，订阅者行用弱化前景色而非白色。 */
+.subscribe-card-subscriber-mobile {
+  line-height: 1.2;
+}
+
 /* 缺失封面时的媒体占位背景（图标 + 底色），对齐音乐媒体卡片 */
 .subscribe-card-placeholder {
   background: rgba(var(--v-theme-on-surface), 0.08);
@@ -1648,6 +1868,22 @@ button.subscribe-card-mobile-state:active {
   backdrop-filter: blur(10px);
   background: rgba(255, 255, 255, 22%);
   box-shadow: 0 2px 8px rgba(255, 255, 255, 15%);
+}
+
+/** 历史完成角标：与洗版徽标共用左上角圆形规格，但使用成功色实心底。 */
+.history-complete-badge {
+  position: absolute;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgb(var(--v-theme-success));
+  block-size: 24px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 50%);
+  inline-size: 24px;
+  inset-block-start: 6px;
+  inset-inline-start: 8px;
 }
 
 @media (width <= 599px) {

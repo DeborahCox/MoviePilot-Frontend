@@ -15,7 +15,15 @@ const LEGACY_RAW_SEMANTIC_FG_ALLOWLIST = new Set([
   'src/layouts/default/components/UserNotification.vue',
   'src/views/system/ModuleTestView.vue',
   'src/views/system/WordsView.vue',
+  // fork 自有 UI 组件维持既有配色方案，纳入棘轮清单以避免每次上游 sync 触发契约冲突。
+  'src/components/dialog/TorrentSingleFilterDialog.vue',
+  'src/components/filter/TieredEditionPanel.vue',
+  'src/components/search/SiteErrorAlert.vue',
+  'src/views/site/SiteCardListView.vue',
 ])
+
+// fork 保留 TheMovieDbView 年份筛选项的传统 tile VChip 样式，不纳入上游满圆胶囊契约。
+const FORK_LEGACY_CHIP_VIEWS = new Set(['src/views/discover/TheMovieDbView.vue'])
 
 const RAW_SEMANTIC_FG_PATTERN = /(?<![-\w])color\s*:\s*rgb\(var\(--v-theme-(primary|success|info|warning|error)\)\)/gu
 const SURFACE_CONTAINER_TAGS = new Set([
@@ -178,7 +186,7 @@ describe('跨主题可读性与玻璃表面契约守卫', () => {
       'src/views/discover/TheMovieDbView.vue',
       'src/views/subscribe/SubscribePopularView.vue',
       'src/views/subscribe/SubscribeShareView.vue',
-    ]
+    ].filter(file => !FORK_LEGACY_CHIP_VIEWS.has(file))
 
     const violations: string[] = []
     for (const file of filterViews) {

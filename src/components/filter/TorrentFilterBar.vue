@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 import { useI18n } from 'vue-i18n'
 import { useEventListener } from '@vueuse/core'
+import TieredEditionPanel from '@/components/filter/TieredEditionPanel.vue'
+import { isEditionTiered } from '@/composables/useEditionGroups'
 import { openSharedDialog } from '@/composables/useSharedDialog'
 import { useNativePageHeader } from '@/native/page'
 
@@ -69,6 +71,9 @@ const getSelectedFilters = computed(() => {
   }
   return filters
 })
+
+/** 仅版本维度且选项较多时启用分组清单；其余维度继续沿用原有平铺 VChipGroup。 */
+const isTieredEdition = (key: string) => isEditionTiered(props.filterOptions[key], key)
 
 /** 给定过滤类型返回原筛选图标。 */
 function getFilterIcon(key: string) {
@@ -429,42 +434,58 @@ useNativePageHeader({
             <VChip v-if="filterForm[key].length > 0" size="small" color="primary" class="ms-1" variant="elevated">
               {{ filterForm[key].length }}
             </VChip>
-            <VMenu activator="parent" :close-on-content-click="false" scrim>
-              <VCard max-width="20rem">
-                <VCardText class="filter-menu-content">
-                  <div class="flex justify-between">
-                    <VBtn variant="text" size="small" color="primary" @click="selectAll(key)">
-                      {{ t('torrent.selectAll') }}
-                    </VBtn>
-                    <VBtn
-                      v-if="filterForm[key].length > 0"
-                      variant="text"
-                      size="small"
-                      color="error"
-                      @click="clearFilter(key)"
+            <VMenu activator="parent" :close-on-content-click="false" scrim class="edition-filter-overlay">
+              <VCard :max-width="isTieredEdition(key) ? '30rem' : '20rem'">
+                <VCardText
+                  class="filter-menu-content"
+                  :class="{ 'filter-menu-tiered': isTieredEdition(key) }"
+                >
+                  <!-- 版本维度选项较多时：原串 chip + 保守分组手风琴（实现见 TieredEditionPanel） -->
+                  <TieredEditionPanel
+                    v-if="isTieredEdition(key)"
+                    :options="filterOptions.edition ?? []"
+                    :selected="filterForm.edition ?? []"
+                    density="compact"
+                    @update:selected="values => handleFilterChange('edition', values)"
+                    @clear="clearFilter('edition')"
+                  />
+
+                  <!-- 其他维度：保持原有平铺多选 -->
+                  <template v-else>
+                    <div class="flex justify-between">
+                      <VBtn variant="text" size="small" color="primary" @click="selectAll(key)">
+                        {{ t('torrent.selectAll') }}
+                      </VBtn>
+                      <VBtn
+                        v-if="filterForm[key].length > 0"
+                        variant="text"
+                        size="small"
+                        color="error"
+                        @click="clearFilter(key)"
+                      >
+                        {{ t('torrent.clear') }}
+                      </VBtn>
+                    </div>
+                    <VChipGroup
+                      :model-value="filterForm[key]"
+                      @update:model-value="(val: string[]) => handleFilterChange(key, val)"
+                      column
+                      multiple
+                      class="filter-options"
                     >
-                      {{ t('torrent.clear') }}
-                    </VBtn>
-                  </div>
-                  <VChipGroup
-                    :model-value="filterForm[key]"
-                    @update:model-value="(val: string[]) => handleFilterChange(key, val)"
-                    column
-                    multiple
-                    class="filter-options"
-                  >
-                    <VChip
-                      v-for="option in filterOptions[key]"
-                      :key="option"
-                      :value="option"
-                      filter
-                      variant="elevated"
-                      class="ma-1 filter-chip"
-                      size="small"
-                    >
-                      {{ option }}
-                    </VChip>
-                  </VChipGroup>
+                      <VChip
+                        v-for="option in filterOptions[key]"
+                        :key="option"
+                        :value="option"
+                        filter
+                        variant="elevated"
+                        class="ma-1 filter-chip"
+                        size="small"
+                      >
+                        {{ option }}
+                      </VChip>
+                    </VChipGroup>
+                  </template>
                 </VCardText>
               </VCard>
             </VMenu>
@@ -726,8 +747,15 @@ useNativePageHeader({
 }
 
 .filter-menu-content {
-  max-block-size: 50vh;
+  max-block-size: min(700px, 70vh);
   overflow-y: auto;
+}
+
+/* 分组面板：消费 glass 弹层 token 对齐综合筛选弹窗材质（非 glass 主题回退实心） */
+.filter-menu-tiered {
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
 }
 
 .filter-options {
@@ -826,4 +854,5 @@ useNativePageHeader({
     gap: 0.375rem;
   }
 }
+
 </style>

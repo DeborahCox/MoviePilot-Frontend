@@ -14,7 +14,7 @@ import { getDisplayImageUrl } from '@/utils/imageUtils'
 import { useGlobalSettingsStore } from '@/stores'
 import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
-import { useId } from 'vue'
+import { nextTick, useId } from 'vue'
 import { useDisplay } from 'vuetify'
 import { en, zhHans, zhHant } from 'vuetify/locale'
 
@@ -62,8 +62,12 @@ interface ActivityDayState {
   refreshContinuation: DayRefreshContinuation | null
   failedRequest: DayLoadRequest | null
   initialized: boolean
+  /** 每日首屏查询成功时刻；事件 started_at 是发生时间，不能冒充查询时间。 */
+  queriedAt: string | null
   loading: boolean
   failed: boolean
+  /** 失败来自整窗扫描时，重试按钮必须重跑窗口而不是只查一天。 */
+  failedSweep: boolean
   queued: boolean
   requestVersion: number
 }
@@ -136,10 +140,18 @@ const touchInput = useMediaQuery('(hover: none), (pointer: coarse)')
 const expanded = ref<string | null>(null)
 /** 日期折叠与选中活动独立；批量选择也作用于随后加载的新日期。 */
 const expandedDateKeys = ref(new Set<string>())
+/** 空档摘要与核查详情各自折叠；id 使用独立前缀，绝不占用日期按钮的 activity-day- 命名空间。 */
+const expandedSummaryKeys = ref(new Set<string>())
+const expandedCheckDates = ref(new Set<string>())
 let dateExpansionMode: 'default' | 'all' | 'none' = 'default'
 const knownDateKeys = new Set<string>()
 /** 首次成功获得非空活动才初始化默认展开，空结果和失败后的轮询也遵循此规则。 */
 let initializedEvents = false
+/** 整窗扫描独立于按日队列，仅用于全局忙碌态；结果仍写回每日缓存。 */
+const sweepActive = ref(false)
+let sweepGeneration = 0
+let initialTargetScrolled = false
+let defaultExpandedDate: string | null = null
 const siteDetails = ref(new Set<string>())
 const runtimeLogs = ref(false)
 const libraryCount = ref<number | null>(null)
@@ -220,8 +232,10 @@ function getDayState(date: string): ActivityDayState {
       refreshContinuation: null,
       failedRequest: null,
       initialized: false,
+      queriedAt: null,
       loading: false,
       failed: false,
+      failedSweep: false,
       queued: false,
       requestVersion: 0,
     })
@@ -327,17 +341,122 @@ const groups = computed(() => {
   }
   return [...result.values()].sort((a, b) => b.date.localeCompare(a.date))
 })
-/** 日模式按日历生成入口；普通分组仅用于有限范围兼容分页。 */
-const displayGroups = computed(() =>
-  dailyMode.value
-    ? calendarDateKeys.value.map(date => {
-        const state = getDayState(date)
-        return { date, label: dateLabel(parseDate(date)!.toISOString()), events: state.items, state }
-      })
-    : groups.value.map(group => ({ ...group, state: undefined })),
+/** 只有已完成核查、明确为空且无进行中请求的日期才能进入摘要条。 */
+function isVerifiedEmptyState(state?: ActivityDayState) {
+  return Boolean(state && state.initialized && !state.loading && !state.queued && !state.failed && !state.items.length)
+}
+
+/** 非摘要日期的三态（未初始化也独立成行），用于单行状态提示。 */
+function dayStatus(state?: ActivityDayState): 'loading' | 'queued' | 'failed' | 'uninitialized' | null {
+  if (!state) return null
+  if (state.loading) return 'loading'
+  if (state.queued) return 'queued'
+  if (state.failed) return 'failed'
+  if (!state.initialized) return 'uninitialized'
+  return null
+}
+
+function fullDateKey(date: string) {
+  const local = parseDate(date)!
+  return `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')}`
+}
+
+function shortDateKey(date: string) {
+  const local = parseDate(date)!
+  return `${String(local.getMonth() + 1).padStart(2, '0')}-${String(local.getDate()).padStart(2, '0')}`
+}
+
+function chipDateLabel(date: string) {
+  return parseDate(date)!.toLocaleDateString(locale.value, { month: 'long', day: 'numeric' })
+}
+
+function emptyRangeLabel(dates: string[]) {
+  const newest = dates[0]
+  const oldest = dates[dates.length - 1]
+  const start = newest === calendarToday.value ? t('subscriptionActivity.today') : fullDateKey(newest)
+  if (dates.length === 1) return t('subscriptionActivity.checkedEmptySingle', { date: start, count: 1 })
+  const end = oldest === calendarToday.value ? t('subscriptionActivity.today') : fullDateKey(oldest)
+  return t('subscriptionActivity.checkedEmptyRange', { start, end, count: dates.length })
+}
+
+interface ActivityDisplayGroup {
+  key: string
+  kind: 'day' | 'empty'
+  date: string
+  label: string
+  events: SubscriptionActivityEvent[]
+  state?: ActivityDayState
+  dates: string[]
+  days: number
+}
+
+/**
+ * 时间倒序投影：有活动或异常状态的日期独立渲染，连续已核查空日期合并成摘要。
+ * 摘要出现在原时间位置，DOM 顺序即视觉和读屏顺序。
+ */
+const displayGroups = computed<ActivityDisplayGroup[]>(() => {
+  if (!dailyMode.value) {
+    return groups.value.map(group => ({
+      key: group.date,
+      kind: 'day' as const,
+      date: group.date,
+      label: group.label,
+      events: group.events,
+      dates: [group.date],
+      days: 1,
+    }))
+  }
+  const result: ActivityDisplayGroup[] = []
+  let run: ActivityDayState[] = []
+  const flush = () => {
+    if (!run.length) return
+    const dates = run.map(state => state.date)
+    result.push({
+      key: dates[0],
+      kind: 'empty',
+      date: dates[0],
+      label: emptyRangeLabel(dates),
+      events: [],
+      dates,
+      days: dates.length,
+    })
+    run = []
+  }
+  for (const date of calendarDateKeys.value) {
+    const state = getDayState(date)
+    // 指定日模式只有一天，合并成摘要条会顶掉「当天暂无订阅活动」的直述。
+    if (timeFilter.value.mode === 'range' && isVerifiedEmptyState(state)) {
+      run.push(state)
+      continue
+    }
+    flush()
+    result.push({
+      key: date,
+      kind: 'day',
+      date,
+      label: dateLabel(parseDate(date)!.toISOString()),
+      events: state.items,
+      state,
+      dates: [date],
+      days: 1,
+    })
+  }
+  flush()
+  return result
+})
+
+/** 仅在范围内每一天都已核查为空时提示切到 30 天，绝不自动扩窗。 */
+const allVerifiedEmpty = computed(
+  () =>
+    dailyMode.value &&
+    timeFilter.value.mode === 'range' &&
+    calendarDateKeys.value.length > 0 &&
+    calendarDateKeys.value.every(date => isVerifiedEmptyState(getDayState(date))),
 )
 const activityLoading = computed(() =>
-  dailyMode.value ? [...dayStates.value.values()].some(state => state.loading || state.queued) : legacyLoading.value,
+  dailyMode.value
+    ? sweepActive.value || [...dayStates.value.values()].some(state => state.loading || state.queued)
+    : legacyLoading.value,
 )
 const collapsibleDates = computed(() => timeFilter.value.mode === 'range')
 /** 隐藏日期保留选中身份，但不再触发详情请求；重开时只补取失效详情。 */
@@ -348,6 +467,202 @@ const visibleExpandedEventId = computed(() => {
 
 function isDateExpanded(date: string) {
   return !collapsibleDates.value || expandedDateKeys.value.has(date)
+}
+
+function isSummaryExpanded(key: string) {
+  return expandedSummaryKeys.value.has(key)
+}
+
+function toggleSummary(key: string) {
+  const next = new Set(expandedSummaryKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedSummaryKeys.value = next
+}
+
+function isCheckExpanded(date: string) {
+  return expandedCheckDates.value.has(date)
+}
+
+function toggleCheck(date: string) {
+  const next = new Set(expandedCheckDates.value)
+  if (next.has(date)) next.delete(date)
+  else next.add(date)
+  expandedCheckDates.value = next
+}
+
+/** 查询完成时刻只取每日状态，跨天显示月日，绝不使用事件的 started_at。 */
+function checkedAtLabel(state?: ActivityDayState) {
+  if (!state?.queriedAt) return ''
+  const queried = new Date(state.queriedAt)
+  const time = queried.toLocaleTimeString(locale.value, { hour: '2-digit', minute: '2-digit', hour12: false })
+  if (localDateKey(queried) === calendarToday.value) return time
+  return `${shortDateKey(localDateKey(queried))} ${time}`
+}
+
+function chipAriaLabel(date: string) {
+  return t('subscriptionActivity.emptyChipAria', {
+    date: chipDateLabel(date),
+    time: checkedAtLabel(getDayState(date)),
+  })
+}
+
+function summaryAriaLabel(group: ActivityDisplayGroup) {
+  return t('subscriptionActivity.emptySummaryAria', { count: group.days, range: emptyRangeLabel(group.dates) })
+}
+
+function dayStatusIcon(status: ReturnType<typeof dayStatus>) {
+  if (status === 'queued') return 'mdi-clock-outline'
+  if (status === 'failed') return 'mdi-alert-circle-outline'
+  if (status === 'uninitialized') return 'mdi-help-circle-outline'
+  return 'mdi-loading'
+}
+
+function statusLabel(status: ReturnType<typeof dayStatus>) {
+  if (status === 'queued') return t('subscriptionActivity.statusQueued')
+  if (status === 'failed') return t('subscriptionActivity.statusFailed')
+  if (status === 'uninitialized') return t('subscriptionActivity.statusUninitialized')
+  return t('subscriptionActivity.statusLoading')
+}
+
+function statusRole(status: ReturnType<typeof dayStatus>) {
+  if (status === 'loading' || status === 'queued') return 'status'
+  if (status === 'failed') return 'alert'
+  return undefined
+}
+
+/** 只有点击「重新查询」才发请求；日期仍为空时只更新 queriedAt。 */
+function recheckEmptyDay(date: string) {
+  const state = getDayState(date)
+  state.initialized = false
+  state.queriedAt = null
+  const checks = new Set(expandedCheckDates.value)
+  checks.delete(date)
+  expandedCheckDates.value = checks
+  return loadDay(date)
+}
+
+/** 首屏仅滚动一次；无活动时不滚动，避免把摘要条推离视口。 */
+async function revealInitialTarget(date: string) {
+  await nextTick()
+  if (initialTargetScrolled) return
+  initialTargetScrolled = true
+  const target = document.querySelector<HTMLElement>(`[data-activity-date="${date}"]`)
+  if (!target || target.getBoundingClientRect().top <= window.innerHeight * 0.4) return
+  const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+  target.scrollIntoView({ block: 'start', behavior: reduceMotion ? 'auto' : 'smooth' })
+}
+
+/** 选中最近一个有活动的日期作为默认展开目标，并保持其活动详情可见。 */
+function useNearestActiveDate(date: string) {
+  if (initializedEvents) return
+  defaultExpandedDate = date
+  // 用户已选择「全部展开」时不得回收其展开范围，只更新默认焦点与选中活动。
+  if (dateExpansionMode !== 'all') expandedDateKeys.value = new Set([date])
+  expanded.value = getDayState(date).items[0]?.event_id ?? null
+  initializedEvents = true
+  void revealInitialTarget(date)
+}
+
+/**
+ * 一次窗口范围查询覆盖所有日历日期：since 取窗口最旧本地零点，until 取明天本地零点。
+ * 逐页 before 翻到游标为空；最多 10 页，触顶时只确认已覆盖日期，绝不把未覆盖日期谎报为空。
+ */
+async function sweepWindow() {
+  if (disposed || dateFilterUnavailable.value || timeFilter.value.mode !== 'range') return
+  const generation = ++sweepGeneration
+  const dates = calendarDateKeys.value
+  if (!dates.length) return
+  invalidateDailyRequests()
+  sweepActive.value = true
+  initialTargetScrolled = false
+
+  const today = parseDate(calendarToday.value)!
+  const tomorrow = localDateKey(new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1))
+  const since = dayBounds(dates[dates.length - 1]).since
+  const until = dayBounds(tomorrow).since
+  const queriedAt = new Date().toISOString()
+  const buckets = new Map<string, SubscriptionActivityEvent[]>()
+  let coveredIndex = -1
+  let exhausted = false
+  let before: string | null = null
+
+  try {
+    for (let page = 1; page <= 10; page++) {
+      const result: SubscriptionActivityPage = await api.get(`subscribe/${props.subscription.id}/activity`, {
+        params: {
+          history: props.history,
+          kind: kind.value || undefined,
+          since,
+          until,
+          limit: 100,
+          before: before ?? undefined,
+        },
+        feedback: 'silent',
+      })
+      if (generation !== sweepGeneration || disposed || dateFilterUnavailable.value) return
+      supportsDateFilter.value = result.supports_date_filter === true
+      if (!supportsDateFilter.value) {
+        // 旧后端不验证边界语义，交给既有降级提示与原分页入口。
+        disableDailyDateFiltering(getDayState(dates[0]))
+        return
+      }
+      for (const item of result.items) {
+        const date = localDateKey(new Date(item.started_at))
+        const index = dates.indexOf(date)
+        if (index === -1) continue
+        const bucket = buckets.get(date) ?? []
+        if (!bucket.some(existing => existing.event_id === item.event_id)) bucket.push(item)
+        buckets.set(date, bucket)
+        coveredIndex = Math.max(coveredIndex, index)
+      }
+      before = result.next_cursor
+      if (!before) {
+        exhausted = true
+        break
+      }
+    }
+    // 游标正常结束才算整窗核查完毕；触顶只确认从最新日期到最旧命中日期的连续区间。
+    if (exhausted) coveredIndex = dates.length - 1
+    for (let index = 0; index <= coveredIndex; index++) {
+      const date = dates[index]
+      const state = getDayState(date)
+      state.items = buckets.get(date) ?? []
+      state.nextCursor = null
+      state.refreshContinuation = null
+      state.failedRequest = null
+      state.failedSweep = false
+      state.initialized = true
+      state.queriedAt = queriedAt
+      state.loading = false
+      state.queued = false
+      state.failed = false
+    }
+    const activeDate = dates.slice(0, coveredIndex + 1).find(date => (buckets.get(date)?.length ?? 0) > 0)
+    if (activeDate) useNearestActiveDate(activeDate)
+    else initializedEvents = false
+  } catch {
+    if (generation !== sweepGeneration || disposed) return
+    // 失败整窗保持未核查，所有日期共享重试入口；不得留下“已核查为空”的假象。
+    for (const date of dates) {
+      const state = getDayState(date)
+      state.initialized = false
+      state.queriedAt = null
+      state.loading = false
+      state.queued = false
+      state.failed = true
+      state.failedSweep = true
+      state.failedRequest = { more: false, quiet: false, before: null, continuation: null }
+    }
+  } finally {
+    if (generation === sweepGeneration && !disposed) sweepActive.value = false
+  }
+}
+
+/** 作废在途整窗扫描：必须先清忙碌态，再由调用方决定是否启动新 sweep。 */
+function cancelSweep() {
+  ++sweepGeneration
+  sweepActive.value = false
 }
 
 /** 仅为首次出现的日期决定初始状态，不能覆盖已知日期的手动开关。 */
@@ -386,9 +701,13 @@ function setAllDates(open: boolean) {
   dateExpansionMode = open ? 'all' : 'none'
   const dates = dailyMode.value ? calendarDateKeys.value : groups.value.map(group => group.date)
   expandedDateKeys.value = new Set(open ? dates : [])
-  if (dailyMode.value) {
-    if (!open) cancelQueuedDayLoads(true)
-    else for (const date of dates) void loadDay(date, false, false, 'expand-all')
+  if (!open) {
+    // 摘要条保持原样，只收起逐日核查详情并把焦点交回「全部展开」。
+    expandedCheckDates.value = new Set()
+    cancelQueuedDayLoads(true)
+    void nextTick(() => document.getElementById('activity-expand-all')?.focus())
+  } else if (dailyMode.value) {
+    for (const date of dates) void loadDay(date, false, false, 'expand-all')
   }
 }
 const progress = computed(() =>
@@ -510,14 +829,12 @@ async function runDayJob(job: DayLoadJob) {
       job.state.nextCursor = page.next_cursor
     }
     job.state.initialized = true
+    // 查询完成时刻与事件发生时刻分开记录，摘要条只读取此字段。
+    job.state.queriedAt = new Date().toISOString()
     job.state.failed = false
+    job.state.failedSweep = false
     job.state.failedRequest = null
-
-    const initialDate = timeFilter.value.mode === 'day' ? timeFilter.value.date : calendarToday.value
-    if (!initializedEvents && job.date === initialDate && job.state.items.length) {
-      expanded.value = job.state.items[0].event_id
-      initializedEvents = true
-    }
+    if (job.state.items.length && !initializedEvents) useNearestActiveDate(job.date)
     if (job.quiet && visibleExpandedEventId.value) void loadDetails(visibleExpandedEventId.value)
   } catch {
     if (isCurrentDayJob(job)) {
@@ -551,7 +868,12 @@ function loadDay(date: string, more = false, quiet = false, source: DayLoadJob['
 
 function retryDay(date: string) {
   const state = getDayState(date)
-  if (disposed || dateFilterUnavailable.value || !state.failedRequest) return
+  if (disposed || dateFilterUnavailable.value) return
+  if (state.failedSweep) {
+    void sweepWindow()
+    return
+  }
+  if (!state.failedRequest) return
   const existing = dayLoadJobs.get(date)
   if (existing) return existing.promise
   return enqueueDayLoad(state, state.failedRequest, 'direct')
@@ -564,6 +886,8 @@ function enqueueDayLoad(state: ActivityDayState, request: DayLoadRequest, source
     resolve = done
   })
   const requestVersion = ++state.requestVersion
+  // 一旦进入按日请求，后续重试必须沿用该日游标而不是重新扫描整窗。
+  state.failedSweep = false
   const job: DayLoadJob = {
     date,
     state,
@@ -638,17 +962,31 @@ async function loadLegacyEvents(more = false, quiet = false) {
 
 /** 筛选变化开启新的每日世代；分页与轮询只触及相应日期状态。 */
 function loadEvents(more = false, quiet = false) {
+  // 切筛选/刷新窗口都淘汰在途整窗扫描，旧响应无权写入新世代。
+  cancelSweep()
   rotateCalendarWindow(false)
   if (dailyMode.value) {
     if (!more && !quiet) {
+      // 切范围/类型保留用户已有展开意图，仅淘汰滚出窗口的日期。
+      const preservedExpanded = new Set(expandedDateKeys.value)
+      const preservedMode = dateExpansionMode
+      const preservedSummaries = new Set(expandedSummaryKeys.value)
+      const preservedChecks = new Set(expandedCheckDates.value)
       ++requestVersion
       resetActivityItems()
       expanded.value = null
-      expandedDateKeys.value = new Set(timeFilter.value.mode === 'range' ? [calendarToday.value] : [])
+      const windowDates = new Set(calendarDateKeys.value)
+      expandedDateKeys.value = new Set([...preservedExpanded].filter(date => windowDates.has(date)))
+      expandedSummaryKeys.value = preservedSummaries
+      expandedCheckDates.value = preservedChecks
       knownDateKeys.clear()
-      dateExpansionMode = 'default'
+      dateExpansionMode = preservedMode
       initializedEvents = false
       dateFilterUnavailable.value = false
+      if (timeFilter.value.mode === 'range') {
+        void sweepWindow()
+        return Promise.resolve()
+      }
     }
     const date = timeFilter.value.mode === 'day' ? timeFilter.value.date : calendarToday.value
     return loadDay(date, more, quiet)
@@ -977,16 +1315,28 @@ function rotateCalendarWindow(loadExpandedDates = true) {
   dayStates.value = new Map([...dayStates.value].filter(([date]) => nextDateSet.has(date)))
   for (const date of nextDates) getDayState(date)
   expandedDateKeys.value = new Set([...expandedDateKeys.value].filter(date => nextDateSet.has(date)))
-  for (const date of nextDates) {
-    if (previousDates.includes(date) || dateExpansionMode === 'none') continue
-    if (dateExpansionMode === 'all' || date === today) {
-      expandedDateKeys.value.add(date)
-      if (dailyMode.value && loadExpandedDates) void loadDay(date, false, false, 'expand-all')
-    }
-  }
   for (const date of [...knownDateKeys]) if (!nextDateSet.has(date)) knownDateKeys.delete(date)
   for (const date of nextDates) knownDateKeys.add(date)
   if (expanded.value && !events.value.some(event => event.event_id === expanded.value)) expanded.value = null
+  // 默认展开日滑出窗口才整体重定位；其余缓存继续沿用，只补新进入窗口的日期。
+  if (loadExpandedDates && dailyMode.value && timeFilter.value.mode === 'range' && dateExpansionMode !== 'none') {
+    if (defaultExpandedDate && !nextDateSet.has(defaultExpandedDate)) {
+      defaultExpandedDate = null
+      initializedEvents = false
+      void sweepWindow()
+    } else {
+      const addedDates = nextDates.filter(date => !previousDates.includes(date))
+      if (addedDates.length) {
+        for (const date of addedDates) {
+          // 集合必须整体替换：就地 add 不会触发模板重渲染，新日期会保持收起。
+          // 展开全部时补全新日期，默认模式只补新的今天，与用户已有选择保持一致。
+          if (dateExpansionMode === 'all' || date === today)
+            expandedDateKeys.value = new Set([...expandedDateKeys.value, date])
+          void loadDay(date, false, false, 'expand-all')
+        }
+      }
+    }
+  }
   return true
 }
 
@@ -1044,6 +1394,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   ++requestVersion
+  cancelSweep()
   invalidateDailyRequests()
   invalidateDetails()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
@@ -1225,324 +1576,465 @@ onBeforeUnmount(() => {
           <strong>{{ t('subscriptionActivity.empty') }}</strong>
         </div>
 
+        <div v-if="allVerifiedEmpty" class="activity-empty-guidance" role="status">
+          <span>{{ t('subscriptionActivity.allEmptyHint') }}</span>
+          <button type="button" class="activity-inline-retry" @click="selectPeriod(30)">
+            {{ periods[1].title }}
+          </button>
+        </div>
+
         <div v-if="collapsibleDates && displayGroups.length && !dateFilterUnavailable" class="activity-date-actions">
-          <VBtn variant="text" size="small" @click="setAllDates(true)">
+          <VBtn id="activity-expand-all" variant="text" size="small" @click="setAllDates(true)">
             {{ t('subscriptionActivity.expandAll') }}
           </VBtn>
-          <VBtn variant="text" size="small" @click="setAllDates(false)">
+          <VBtn id="activity-collapse-all" variant="text" size="small" @click="setAllDates(false)">
             {{ t('subscriptionActivity.collapseAll') }}
           </VBtn>
         </div>
-        <section v-for="group in displayGroups" :key="group.date" class="activity-day">
-          <h3 class="activity-date num">
-            <button
-              v-if="collapsibleDates"
-              type="button"
-              class="activity-date-toggle"
-              :aria-expanded="isDateExpanded(group.date)"
-              :aria-controls="`activity-day-${group.date}`"
-              @click="toggleDate(group.date)"
-            >
-              <VIcon :icon="isDateExpanded(group.date) ? 'mdi-chevron-down' : 'mdi-chevron-right'" size="18" />
-              <span class="activity-date-label">{{ group.label }}</span>
-              <span v-if="!group.state || group.state.initialized" class="activity-date-count">
-                {{ t('common.loadedCount', { count: group.events.length }) }}
-              </span>
-            </button>
-            <template v-else>
-              <span class="activity-date-label">{{ group.label }}</span>
-              <span v-if="!group.state || group.state.initialized" class="activity-date-count">
-                {{ t('common.loadedCount', { count: group.events.length }) }}
-              </span>
+        <template v-for="group in displayGroups" :key="group.key">
+          <section
+            v-if="group.kind === 'day'"
+            class="activity-day"
+            :class="{ 'activity-day--status': !group.events.length && dayStatus(group.state) }"
+            :data-activity-date="group.date"
+          >
+            <template v-if="!group.events.length && dayStatus(group.state)">
+              <div :id="`activity-day-${group.date}`" class="activity-day-list activity-day-list--status">
+                <div class="activity-status-line" :role="statusRole(dayStatus(group.state))">
+                  <button
+                    type="button"
+                    class="activity-date-toggle activity-date-toggle--compact"
+                    :aria-expanded="isDateExpanded(group.date)"
+                    :aria-controls="`activity-day-${group.date}`"
+                    @click="toggleDate(group.date)"
+                  >
+                    <VProgressCircular
+                      v-if="dayStatus(group.state) === 'loading'"
+                      indeterminate
+                      size="16"
+                      width="2"
+                      color="primary"
+                    />
+                    <VIcon
+                      v-else
+                      :icon="dayStatusIcon(dayStatus(group.state))"
+                      :color="dayStatus(group.state) === 'failed' ? 'error' : undefined"
+                      size="16"
+                    />
+                    <span class="activity-date-label">{{ group.label }}</span>
+                    <span class="activity-status-text">{{ statusLabel(dayStatus(group.state)) }}</span>
+                  </button>
+                  <button
+                    v-if="dayStatus(group.state) === 'failed'"
+                    type="button"
+                    class="activity-inline-retry"
+                    @click="retryDay(group.date)"
+                  >
+                    {{ t('common.retry') }}
+                  </button>
+                </div>
+              </div>
             </template>
-          </h3>
-          <div :id="`activity-day-${group.date}`" class="activity-day-list">
-            <template v-if="isDateExpanded(group.date) && !dateFilterUnavailable">
-              <article
-                v-for="event in group.events"
-                :key="event.event_id"
-                class="activity-event"
-                :class="{
-                  'activity-event--open': expanded === event.event_id,
-                  'activity-event--compact': !['search', 'refresh'].includes(event.kind),
-                }"
-              >
+            <template v-else>
+              <h3 class="activity-date num">
                 <button
+                  v-if="collapsibleDates"
                   type="button"
-                  class="activity-row"
-                  :aria-expanded="expanded === event.event_id"
-                  :aria-controls="`activity-detail-${event.event_id}`"
-                  @click="expanded = expanded === event.event_id ? null : event.event_id"
+                  class="activity-date-toggle"
+                  :aria-expanded="isDateExpanded(group.date)"
+                  :aria-controls="`activity-day-${group.date}`"
+                  @click="toggleDate(group.date)"
                 >
-                  <span class="activity-icon" :class="`activity-icon--${kindTone(event.kind)}`">
-                    <VIcon :icon="icon(event.kind)" size="18" />
+                  <VIcon :icon="isDateExpanded(group.date) ? 'mdi-chevron-down' : 'mdi-chevron-right'" size="18" />
+                  <span class="activity-date-label">{{ group.label }}</span>
+                  <span v-if="!group.state || group.state.initialized" class="activity-date-count">
+                    {{ t('common.loadedCount', { count: group.events.length }) }}
                   </span>
-                  <time class="num" :datetime="event.started_at">{{ time(event.started_at) }}</time>
-                  <span class="activity-action">
-                    <strong>{{ title(event.kind) }}</strong>
-                    <small v-if="['search', 'refresh'].includes(event.kind)">
-                      {{
-                        t(
-                          `subscriptionActivity.source.${event.source === 'manual' || event.source === 'user' || event.source === 'targeted' ? 'user' : 'automatic'}`,
-                        )
-                      }}
-                    </small>
-                  </span>
-                  <span
-                    v-if="['search', 'refresh'].includes(event.kind)"
-                    class="activity-status"
-                    :class="`activity-status--${tone(event.status)}`"
-                  >
-                    <VIcon :icon="statusIcon(event)" size="14" />
-                    <span>
-                      {{
-                        t(
-                          `subscriptionActivity.status.${event.details.phase === 'queued' && event.status === 'waiting' ? 'queued' : event.status}`,
-                        )
-                      }}
-                    </span>
-                  </span>
-                  <span class="activity-summary num">
-                    <span>{{ summary(event) }}</span>
-                    <small v-if="event.counts.failed_sites">
-                      {{ t('subscriptionActivity.failedSites', { count: event.counts.failed_sites }) }}
-                    </small>
-                    <small v-if="event.details.retry_at">
-                      {{
-                        t(
-                          event.details.phase === 'queued'
-                            ? 'subscriptionActivity.scheduledAt'
-                            : 'subscriptionActivity.retryAt',
-                          { time: time(event.details.retry_at) },
-                        )
-                      }}
-                    </small>
-                  </span>
-                  <span
-                    v-if="expanded !== event.event_id && ['search', 'refresh'].includes(event.kind)"
-                    class="activity-details-label"
-                  >
-                    {{ t('subscriptionActivity.viewDetails') }}
-                  </span>
-                  <VIcon
-                    :icon="expanded === event.event_id ? 'mdi-chevron-up' : 'mdi-chevron-right'"
-                    size="18"
-                    class="activity-chevron"
-                  />
                 </button>
-
-                <div
-                  v-if="expanded === event.event_id"
-                  :id="`activity-detail-${event.event_id}`"
-                  class="activity-detail"
-                >
-                  <div
-                    v-if="detailLoading.has(event.event_id) && !hasDetails(event)"
-                    class="activity-empty activity-empty--inline"
-                    role="status"
+                <template v-else>
+                  <span class="activity-date-label">{{ group.label }}</span>
+                  <span v-if="!group.state || group.state.initialized" class="activity-date-count">
+                    {{ t('common.loadedCount', { count: group.events.length }) }}
+                  </span>
+                </template>
+              </h3>
+              <div :id="`activity-day-${group.date}`" class="activity-day-list">
+                <template v-if="isDateExpanded(group.date) && !dateFilterUnavailable">
+                  <article
+                    v-for="event in group.events"
+                    :key="event.event_id"
+                    class="activity-event"
+                    :class="{
+                      'activity-event--open': expanded === event.event_id,
+                      'activity-event--compact': !['search', 'refresh'].includes(event.kind),
+                    }"
                   >
-                    <VProgressCircular indeterminate size="24" width="2.5" color="primary" />
-                    <span>{{ t('common.loading') }}</span>
-                  </div>
-                  <div
-                    v-else-if="detailFailed.has(event.event_id) && !hasDetails(event)"
-                    class="activity-empty activity-empty--inline"
-                    role="alert"
-                  >
-                    <span>{{ t('subscriptionActivity.detailFailed') }}</span>
-                    <VBtn variant="tonal" size="small" @click="loadDetails(event.event_id)">{{
-                      t('common.retry')
-                    }}</VBtn>
-                  </div>
-                  <template v-else-if="['search', 'refresh'].includes(event.kind)">
-                    <p v-if="detailFailed.has(event.event_id)" role="alert" class="activity-muted mb-2">
-                      {{ t('subscriptionActivity.detailFailed') }}
-                      <VBtn size="small" variant="text" @click="loadDetails(event.event_id)">{{
-                        t('common.retry')
-                      }}</VBtn>
-                    </p>
-                    <div class="activity-detail-summary">
-                      <h3>
-                        <VProgressCircular
-                          v-if="detailLoading.has(event.event_id)"
-                          size="15"
-                          width="2"
-                          indeterminate
-                          color="primary"
-                          :aria-label="t('common.loading')"
-                        />
-                        {{
-                          t(
-                            event.counts.submitted
-                              ? 'subscriptionActivity.roundResult'
-                              : 'subscriptionActivity.whyNoDownload',
-                          )
-                        }}
-                      </h3>
-                      <p class="activity-result num">
-                        <strong>
+                    <button
+                      type="button"
+                      class="activity-row"
+                      :aria-expanded="expanded === event.event_id"
+                      :aria-controls="`activity-detail-${event.event_id}`"
+                      @click="expanded = expanded === event.event_id ? null : event.event_id"
+                    >
+                      <span class="activity-icon" :class="`activity-icon--${kindTone(event.kind)}`">
+                        <VIcon :icon="icon(event.kind)" size="18" />
+                      </span>
+                      <time class="num" :datetime="event.started_at">{{ time(event.started_at) }}</time>
+                      <span class="activity-action">
+                        <strong>{{ title(event.kind) }}</strong>
+                        <small v-if="['search', 'refresh'].includes(event.kind)">
                           {{
-                            t(`subscriptionActivity.${resultKey(event)}`, {
-                              count: event.counts.submitted || event.counts.related || 0,
+                            t(
+                              `subscriptionActivity.source.${event.source === 'manual' || event.source === 'user' || event.source === 'targeted' ? 'user' : 'automatic'}`,
+                            )
+                          }}
+                        </small>
+                      </span>
+                      <span
+                        v-if="['search', 'refresh'].includes(event.kind)"
+                        class="activity-status"
+                        :class="`activity-status--${tone(event.status)}`"
+                      >
+                        <VIcon :icon="statusIcon(event)" size="14" />
+                        <span>
+                          {{
+                            t(
+                              `subscriptionActivity.status.${event.details.phase === 'queued' && event.status === 'waiting' ? 'queued' : event.status}`,
+                            )
+                          }}
+                        </span>
+                      </span>
+                      <span class="activity-summary num">
+                        <span>{{ summary(event) }}</span>
+                        <small v-if="event.counts.failed_sites">
+                          {{ t('subscriptionActivity.failedSites', { count: event.counts.failed_sites }) }}
+                        </small>
+                        <small v-if="event.details.retry_at">
+                          {{
+                            t(
+                              event.details.phase === 'queued'
+                                ? 'subscriptionActivity.scheduledAt'
+                                : 'subscriptionActivity.retryAt',
+                              { time: time(event.details.retry_at) },
+                            )
+                          }}
+                        </small>
+                      </span>
+                      <span
+                        v-if="expanded !== event.event_id && ['search', 'refresh'].includes(event.kind)"
+                        class="activity-details-label"
+                      >
+                        {{ t('subscriptionActivity.viewDetails') }}
+                      </span>
+                      <VIcon
+                        :icon="expanded === event.event_id ? 'mdi-chevron-up' : 'mdi-chevron-right'"
+                        size="18"
+                        class="activity-chevron"
+                      />
+                    </button>
+
+                    <div
+                      v-if="expanded === event.event_id"
+                      :id="`activity-detail-${event.event_id}`"
+                      class="activity-detail"
+                    >
+                      <div
+                        v-if="detailLoading.has(event.event_id) && !hasDetails(event)"
+                        class="activity-empty activity-empty--inline"
+                        role="status"
+                      >
+                        <VProgressCircular indeterminate size="24" width="2.5" color="primary" />
+                        <span>{{ t('common.loading') }}</span>
+                      </div>
+                      <div
+                        v-else-if="detailFailed.has(event.event_id) && !hasDetails(event)"
+                        class="activity-empty activity-empty--inline"
+                        role="alert"
+                      >
+                        <span>{{ t('subscriptionActivity.detailFailed') }}</span>
+                        <VBtn variant="tonal" size="small" @click="loadDetails(event.event_id)">{{
+                          t('common.retry')
+                        }}</VBtn>
+                      </div>
+                      <template v-else-if="['search', 'refresh'].includes(event.kind)">
+                        <p v-if="detailFailed.has(event.event_id)" role="alert" class="activity-muted mb-2">
+                          {{ t('subscriptionActivity.detailFailed') }}
+                          <VBtn size="small" variant="text" @click="loadDetails(event.event_id)">{{
+                            t('common.retry')
+                          }}</VBtn>
+                        </p>
+                        <div class="activity-detail-summary">
+                          <h3>
+                            <VProgressCircular
+                              v-if="detailLoading.has(event.event_id)"
+                              size="15"
+                              width="2"
+                              indeterminate
+                              color="primary"
+                              :aria-label="t('common.loading')"
+                            />
+                            {{
+                              t(
+                                event.counts.submitted
+                                  ? 'subscriptionActivity.roundResult'
+                                  : 'subscriptionActivity.whyNoDownload',
+                              )
+                            }}
+                          </h3>
+                          <p class="activity-result num">
+                            <strong>
+                              {{
+                                t(`subscriptionActivity.${resultKey(event)}`, {
+                                  count: event.counts.submitted || event.counts.related || 0,
+                                })
+                              }}
+                            </strong>
+                          </p>
+                          <p class="activity-explanation">
+                            {{
+                              event.details.reason ||
+                              t(
+                                event.counts.submitted
+                                  ? 'subscriptionActivity.submittedHint'
+                                  : 'subscriptionActivity.waitingHint',
+                              )
+                            }}
+                          </p>
+                        </div>
+
+                        <div class="activity-stages">
+                          <div v-for="stage in stages(event)" :key="stage.key" class="activity-stage">
+                            <span
+                              class="activity-stage-icon"
+                              :class="{ 'activity-stage-icon--success': stage.key === 'qualified' }"
+                            >
+                              <VIcon :icon="stage.icon" size="18" />
+                            </span>
+                            <div class="activity-stage-body">
+                              <span>{{ stage.label }}</span>
+                              <strong class="num">
+                                {{ stage.value }} <small>{{ t('subscriptionActivity.items') }}</small>
+                              </strong>
+                            </div>
+                          </div>
+                        </div>
+
+                        <p v-if="event.counts.initial_submitted !== undefined" class="activity-explanation num mt-3">
+                          {{
+                            t('subscriptionActivity.downloadSummary', {
+                              initial: event.counts.initial_submitted || 0,
+                              upgrade: event.counts.upgrade_submitted || 0,
+                              full: event.counts.full_upgrade_submitted || 0,
                             })
                           }}
-                        </strong>
-                      </p>
-                      <p class="activity-explanation">
-                        {{
-                          event.details.reason ||
-                          t(
-                            event.counts.submitted
-                              ? 'subscriptionActivity.submittedHint'
-                              : 'subscriptionActivity.waitingHint',
-                          )
-                        }}
-                      </p>
-                    </div>
+                        </p>
 
-                    <div class="activity-stages">
-                      <div v-for="stage in stages(event)" :key="stage.key" class="activity-stage">
-                        <span
-                          class="activity-stage-icon"
-                          :class="{ 'activity-stage-icon--success': stage.key === 'qualified' }"
-                        >
-                          <VIcon :icon="stage.icon" size="18" />
-                        </span>
-                        <div class="activity-stage-body">
-                          <span>{{ stage.label }}</span>
-                          <strong class="num">
-                            {{ stage.value }} <small>{{ t('subscriptionActivity.items') }}</small>
-                          </strong>
-                        </div>
-                      </div>
-                    </div>
-
-                    <p v-if="event.counts.initial_submitted !== undefined" class="activity-explanation num mt-3">
-                      {{
-                        t('subscriptionActivity.downloadSummary', {
-                          initial: event.counts.initial_submitted || 0,
-                          upgrade: event.counts.upgrade_submitted || 0,
-                          full: event.counts.full_upgrade_submitted || 0,
-                        })
-                      }}
-                    </p>
-
-                    <h4 class="num">{{ t('subscriptionActivity.resources', { count: event.counts.related || 0 }) }}</h4>
-                    <div class="activity-table-scroll">
-                      <table class="activity-table">
-                        <thead>
-                          <tr>
-                            <th>{{ t('subscriptionActivity.resourceName') }}</th>
-                            <th>{{ t('subscriptionActivity.resourceSite') }}</th>
-                            <th>{{ t('subscriptionActivity.decision') }}</th>
-                            <th>{{ t('subscriptionActivity.submissionType') }}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <tr v-for="(resource, index) in event.details.resources || []" :key="index">
-                            <td class="activity-table-title">{{ resource.title }}</td>
-                            <td class="activity-table-site">
-                              {{ resource.site || t('subscriptionActivity.unknownSite') }}
-                            </td>
-                            <td>
-                              <span class="activity-decision-cell">
-                                <VOverlay
-                                  v-if="resource.priority_levels?.length"
-                                  :attach="`#${dialogId}`"
-                                  :model-value="activePriorityResource === resource"
-                                  location-strategy="connected"
-                                  location="top"
-                                  scroll-strategy="close"
-                                  :offset="6"
-                                  :scrim="false"
-                                  :open-on-hover="!touchInput"
-                                  :open-on-click="false"
-                                  :open-delay="0"
-                                  :close-delay="150"
-                                  @update:model-value="togglePriorityTooltip(resource, $event)"
-                                >
-                                  <template #activator="{ props: trigger, isActive }">
-                                    <button
-                                      v-bind="trigger"
-                                      type="button"
-                                      class="activity-priority-trigger"
-                                      :aria-label="`${t('ruleTest.levels.title')} · ${resource.title}`"
-                                      :aria-describedby="isActive ? `${priorityTooltipId}-${index}` : undefined"
-                                      @click.stop="handlePriorityClick($event, resource)"
-                                      @keydown="scrollPriorityTooltip"
+                        <h4 class="num">
+                          {{ t('subscriptionActivity.resources', { count: event.counts.related || 0 }) }}
+                        </h4>
+                        <div class="activity-table-scroll">
+                          <table class="activity-table">
+                            <thead>
+                              <tr>
+                                <th>{{ t('subscriptionActivity.resourceName') }}</th>
+                                <th>{{ t('subscriptionActivity.resourceSite') }}</th>
+                                <th>{{ t('subscriptionActivity.decision') }}</th>
+                                <th>{{ t('subscriptionActivity.submissionType') }}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              <tr v-for="(resource, index) in event.details.resources || []" :key="index">
+                                <td class="activity-table-title">{{ resource.title }}</td>
+                                <td class="activity-table-site">
+                                  {{ resource.site || t('subscriptionActivity.unknownSite') }}
+                                </td>
+                                <td>
+                                  <span class="activity-decision-cell">
+                                    <VOverlay
+                                      v-if="resource.priority_levels?.length"
+                                      :attach="`#${dialogId}`"
+                                      :model-value="activePriorityResource === resource"
+                                      location-strategy="connected"
+                                      location="top"
+                                      scroll-strategy="close"
+                                      :offset="6"
+                                      :scrim="false"
+                                      :open-on-hover="!touchInput"
+                                      :open-on-click="false"
+                                      :open-delay="0"
+                                      :close-delay="150"
+                                      @update:model-value="togglePriorityTooltip(resource, $event)"
                                     >
-                                      <VIcon icon="mdi-information-outline" size="16" />
-                                    </button>
-                                  </template>
-                                  <div
-                                    :id="`${priorityTooltipId}-${index}`"
-                                    role="tooltip"
-                                    class="activity-priority-tooltip elevation-4"
-                                  >
-                                    <div v-for="level in resource.priority_levels" :key="level.priority">
-                                      <strong class="num me-2">P{{ level.priority }}</strong>
-                                      <span>{{ level.expression }}</span>
-                                      <div class="activity-muted">{{ level.reason }}</div>
-                                    </div>
-                                  </div>
-                                </VOverlay>
-                                <VIcon
-                                  v-else
-                                  :icon="
-                                    resource.decision === 'submitted'
-                                      ? 'mdi-check-circle-outline'
-                                      : resource.decision === 'qualified'
-                                        ? 'mdi-check'
-                                        : 'mdi-information-outline'
-                                  "
-                                  size="16"
-                                  :class="resource.decision === 'submitted' ? 'activity-success' : 'activity-muted'"
-                                />
-                                <span>
-                                  {{ resource.reason || t(`subscriptionActivity.decisionLabel.${resource.decision}`) }}
-                                </span>
-                              </span>
-                            </td>
-                            <td>
-                              <span v-if="resource.decision === 'submitted'" class="activity-type-pill">
-                                {{
-                                  t(
-                                    `subscriptionActivity.downloadType.${subscriptionDownloadKey(resource.subscription_download)}`,
-                                  )
-                                }}
-                              </span>
-                              <span v-else class="activity-muted">—</span>
-                            </td>
-                          </tr>
-                          <tr v-if="!event.details.resources?.length">
-                            <td colspan="4" class="activity-muted">
-                              {{ t('subscriptionActivity.noRelatedResources') }}
-                            </td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
+                                      <template #activator="{ props: trigger, isActive }">
+                                        <button
+                                          v-bind="trigger"
+                                          type="button"
+                                          class="activity-priority-trigger"
+                                          :aria-label="`${t('ruleTest.levels.title')} · ${resource.title}`"
+                                          :aria-describedby="isActive ? `${priorityTooltipId}-${index}` : undefined"
+                                          @click.stop="handlePriorityClick($event, resource)"
+                                          @keydown="scrollPriorityTooltip"
+                                        >
+                                          <VIcon icon="mdi-information-outline" size="16" />
+                                        </button>
+                                      </template>
+                                      <div
+                                        :id="`${priorityTooltipId}-${index}`"
+                                        role="tooltip"
+                                        class="activity-priority-tooltip elevation-4"
+                                      >
+                                        <div v-for="level in resource.priority_levels" :key="level.priority">
+                                          <strong class="num me-2">P{{ level.priority }}</strong>
+                                          <span>{{ level.expression }}</span>
+                                          <div class="activity-muted">{{ level.reason }}</div>
+                                        </div>
+                                      </div>
+                                    </VOverlay>
+                                    <VIcon
+                                      v-else
+                                      :icon="
+                                        resource.decision === 'submitted'
+                                          ? 'mdi-check-circle-outline'
+                                          : resource.decision === 'qualified'
+                                            ? 'mdi-check'
+                                            : 'mdi-information-outline'
+                                      "
+                                      size="16"
+                                      :class="resource.decision === 'submitted' ? 'activity-success' : 'activity-muted'"
+                                    />
+                                    <span>
+                                      {{ resource.reason || t(`subscriptionActivity.decisionLabel.${resource.decision}`) }}
+                                    </span>
+                                  </span>
+                                </td>
+                                <td>
+                                  <span v-if="resource.decision === 'submitted'" class="activity-type-pill">
+                                    {{
+                                      t(
+                                        `subscriptionActivity.downloadType.${subscriptionDownloadKey(resource.subscription_download)}`,
+                                      )
+                                    }}
+                                  </span>
+                                  <span v-else class="activity-muted">—</span>
+                                </td>
+                              </tr>
+                              <tr v-if="!event.details.resources?.length">
+                                <td colspan="4" class="activity-muted">
+                                  {{ t('subscriptionActivity.noRelatedResources') }}
+                                </td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
 
-                    <p v-if="event.details.resources_omitted" class="activity-muted num mt-2 mb-0">
-                      {{ t('subscriptionActivity.omitted', { count: event.details.resources_omitted }) }}
-                    </p>
+                        <p v-if="event.details.resources_omitted" class="activity-muted num mt-2 mb-0">
+                          {{ t('subscriptionActivity.omitted', { count: event.details.resources_omitted }) }}
+                        </p>
 
-                    <div v-if="event.details.sites?.length || rules(event).length" class="activity-disclosures">
-                      <button
-                        v-if="event.details.sites?.length"
-                        type="button"
-                        class="activity-site-toggle num"
-                        :aria-expanded="siteDetails.has(event.event_id)"
-                        @click="toggleSites(event.event_id)"
+                        <div v-if="event.details.sites?.length || rules(event).length" class="activity-disclosures">
+                          <button
+                            v-if="event.details.sites?.length"
+                            type="button"
+                            class="activity-site-toggle num"
+                            :aria-expanded="siteDetails.has(event.event_id)"
+                            @click="toggleSites(event.event_id)"
+                          >
+                            <VIcon icon="mdi-format-list-bulleted" size="17" />
+                            <span>{{
+                              t('subscriptionActivity.siteDetails', { count: event.details.sites.length })
+                            }}</span>
+                            <VIcon
+                              size="18"
+                              :icon="siteDetails.has(event.event_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'"
+                            />
+                          </button>
+                          <details v-if="rules(event).length" class="activity-rules">
+                            <summary>
+                              {{
+                                t(
+                                  event.details.phase === 'queued'
+                                    ? 'subscriptionActivity.queuedRules'
+                                    : 'subscriptionActivity.frozenRules',
+                                )
+                              }}
+                            </summary>
+                            <dl>
+                              <template v-for="[field, value] in rules(event)" :key="field">
+                                <dt>{{ fieldLabel(field) }}</dt>
+                                <dd>{{ valueLabel(value, field) }}</dd>
+                              </template>
+                            </dl>
+                          </details>
+                        </div>
+
+                        <ul v-if="siteDetails.has(event.event_id)" class="activity-site-list num">
+                          <li v-for="site in event.details.sites" :key="site.id">
+                            <span class="activity-site-name">{{ site.name }}</span>
+                            <span class="activity-muted">
+                              {{ t('subscriptionActivity.siteCandidates', { count: site.candidates }) }}
+                            </span>
+                            <span>{{ t(`subscriptionActivity.siteStatus.${site.status}`) }}</span>
+                          </li>
+                        </ul>
+
+                        <p v-if="event.kind === 'refresh'" class="activity-footnote num">
+                          {{
+                            t('subscriptionActivity.sharedHint', {
+                              shared: event.counts.discovered || 0,
+                              related: event.counts.related || 0,
+                            })
+                          }}
+                        </p>
+                      </template>
+
+                      <template v-else>
+                        <h3>{{ title(event.kind) }}</h3>
+                        <p class="activity-explanation mb-0">{{ summary(event) }}</p>
+                      </template>
+
+                      <details
+                        v-if="event.details.attempts && event.details.attempts.length > 1"
+                        class="activity-rules mt-3"
                       >
-                        <VIcon icon="mdi-format-list-bulleted" size="17" />
-                        <span>{{ t('subscriptionActivity.siteDetails', { count: event.details.sites.length }) }}</span>
-                        <VIcon
-                          size="18"
-                          :icon="siteDetails.has(event.event_id) ? 'mdi-chevron-up' : 'mdi-chevron-down'"
-                        />
-                      </button>
-                      <details v-if="rules(event).length" class="activity-rules">
+                        <summary class="num">
+                          {{ t('subscriptionActivity.attempts', { count: event.details.attempts.length }) }}
+                        </summary>
+                        <ol class="activity-attempts num">
+                          <li v-for="(attempt, index) in event.details.attempts" :key="index">
+                            <strong>
+                              {{ time(attempt.started_at) }} · {{ t(`subscriptionActivity.status.${attempt.status}`) }}
+                            </strong>
+                            <p>
+                              {{
+                                t('subscriptionActivity.attemptSummary', {
+                                  related: attempt.counts.related || 0,
+                                  submitted: attempt.counts.submitted || 0,
+                                })
+                              }}
+                            </p>
+                            <dl>
+                              <template
+                                v-for="[field, value] in Object.entries(attempt.rules).filter(
+                                  ([, value]) =>
+                                    value !== null &&
+                                    value !== '' &&
+                                    value !== 0 &&
+                                    (!Array.isArray(value) || value.length),
+                                )"
+                                :key="field"
+                              >
+                                <dt>{{ fieldLabel(field) }}</dt>
+                                <dd>{{ valueLabel(value, field) }}</dd>
+                              </template>
+                            </dl>
+                          </li>
+                        </ol>
+                      </details>
+
+                      <details
+                        v-if="!['search', 'refresh'].includes(event.kind) && rules(event).length"
+                        class="activity-rules mt-3"
+                      >
                         <summary>
                           {{
                             t(
@@ -1560,130 +2052,87 @@ onBeforeUnmount(() => {
                         </dl>
                       </details>
                     </div>
-
-                    <ul v-if="siteDetails.has(event.event_id)" class="activity-site-list num">
-                      <li v-for="site in event.details.sites" :key="site.id">
-                        <span class="activity-site-name">{{ site.name }}</span>
-                        <span class="activity-muted">
-                          {{ t('subscriptionActivity.siteCandidates', { count: site.candidates }) }}
-                        </span>
-                        <span>{{ t(`subscriptionActivity.siteStatus.${site.status}`) }}</span>
-                      </li>
-                    </ul>
-
-                    <p v-if="event.kind === 'refresh'" class="activity-footnote num">
-                      {{
-                        t('subscriptionActivity.sharedHint', {
-                          shared: event.counts.discovered || 0,
-                          related: event.counts.related || 0,
-                        })
-                      }}
+                  </article>
+                  <div v-if="group.state" class="activity-load-more">
+                    <div v-if="group.state.failed" class="activity-empty activity-empty--inline" role="alert">
+                      <strong>{{ t('subscriptionActivity.statusFailed') }}</strong>
+                      <VBtn
+                        variant="tonal"
+                        color="primary"
+                        size="small"
+                        :loading="group.state.loading || group.state.queued"
+                        @click="retryDay(group.date)"
+                      >
+                        {{ t('common.retry') }}
+                      </VBtn>
+                    </div>
+                    <VBtn
+                      v-else-if="group.state.refreshContinuation || group.state.nextCursor"
+                      variant="tonal"
+                      size="small"
+                      :loading="group.state.loading || group.state.queued"
+                      @click="loadDay(group.date, true)"
+                    >
+                      {{ t('subscriptionActivity.loadDayMore') }}
+                    </VBtn>
+                    <div
+                      v-else-if="group.state.loading || group.state.queued"
+                      class="activity-empty activity-empty--inline"
+                      role="status"
+                    >
+                      <VProgressCircular indeterminate size="24" width="2" color="primary" />
+                      <span>{{ t('common.loading') }}</span>
+                    </div>
+                    <p v-else-if="group.state.initialized" class="activity-muted ma-0" role="status">
+                      {{ t(group.events.length ? 'subscriptionActivity.dayEnd' : 'subscriptionActivity.dayEmpty') }}
                     </p>
-                  </template>
-
-                  <template v-else>
-                    <h3>{{ title(event.kind) }}</h3>
-                    <p class="activity-explanation mb-0">{{ summary(event) }}</p>
-                  </template>
-
-                  <details
-                    v-if="event.details.attempts && event.details.attempts.length > 1"
-                    class="activity-rules mt-3"
-                  >
-                    <summary class="num">
-                      {{ t('subscriptionActivity.attempts', { count: event.details.attempts.length }) }}
-                    </summary>
-                    <ol class="activity-attempts num">
-                      <li v-for="(attempt, index) in event.details.attempts" :key="index">
-                        <strong>
-                          {{ time(attempt.started_at) }} · {{ t(`subscriptionActivity.status.${attempt.status}`) }}
-                        </strong>
-                        <p>
-                          {{
-                            t('subscriptionActivity.attemptSummary', {
-                              related: attempt.counts.related || 0,
-                              submitted: attempt.counts.submitted || 0,
-                            })
-                          }}
-                        </p>
-                        <dl>
-                          <template
-                            v-for="[field, value] in Object.entries(attempt.rules).filter(
-                              ([, value]) =>
-                                value !== null &&
-                                value !== '' &&
-                                value !== 0 &&
-                                (!Array.isArray(value) || value.length),
-                            )"
-                            :key="field"
-                          >
-                            <dt>{{ fieldLabel(field) }}</dt>
-                            <dd>{{ valueLabel(value, field) }}</dd>
-                          </template>
-                        </dl>
-                      </li>
-                    </ol>
-                  </details>
-
-                  <details
-                    v-if="!['search', 'refresh'].includes(event.kind) && rules(event).length"
-                    class="activity-rules mt-3"
-                  >
-                    <summary>
-                      {{
-                        t(
-                          event.details.phase === 'queued'
-                            ? 'subscriptionActivity.queuedRules'
-                            : 'subscriptionActivity.frozenRules',
-                        )
-                      }}
-                    </summary>
-                    <dl>
-                      <template v-for="[field, value] in rules(event)" :key="field">
-                        <dt>{{ fieldLabel(field) }}</dt>
-                        <dd>{{ valueLabel(value, field) }}</dd>
-                      </template>
-                    </dl>
-                  </details>
-                </div>
-              </article>
-              <div v-if="group.state" class="activity-load-more">
-                <div v-if="group.state.failed" class="activity-empty activity-empty--inline" role="alert">
-                  <strong>{{ t('subscriptionActivity.loadFailed') }}</strong>
-                  <VBtn
-                    variant="tonal"
-                    color="primary"
-                    size="small"
-                    :loading="group.state.loading || group.state.queued"
-                    @click="retryDay(group.date)"
-                  >
-                    {{ t('common.retry') }}
-                  </VBtn>
-                </div>
-                <VBtn
-                  v-else-if="group.state.refreshContinuation || group.state.nextCursor"
-                  variant="tonal"
-                  size="small"
-                  :loading="group.state.loading || group.state.queued"
-                  @click="loadDay(group.date, true)"
-                >
-                  {{ t('subscriptionActivity.loadDayMore') }}
-                </VBtn>
-                <div
-                  v-else-if="group.state.loading || group.state.queued"
-                  class="activity-empty activity-empty--inline"
-                  role="status"
-                >
-                  <VProgressCircular indeterminate size="24" width="2" color="primary" />
-                  <span>{{ t('common.loading') }}</span>
-                </div>
-                <p v-else-if="group.state.initialized" class="activity-muted ma-0" role="status">
-                  {{ t(group.events.length ? 'subscriptionActivity.dayEnd' : 'subscriptionActivity.dayEmpty') }}
-                </p>
+                  </div>
+                </template>
               </div>
             </template>
-          </div>
-        </section>
+          </section>
+
+          <section v-else class="activity-empty-summary">
+            <button
+              type="button"
+              class="activity-empty-summary-toggle"
+              :aria-expanded="isSummaryExpanded(group.key)"
+              :aria-controls="`activity-empty-summary-${group.key}`"
+              :aria-label="summaryAriaLabel(group)"
+              @click="toggleSummary(group.key)"
+            >
+              <VIcon icon="mdi-check-circle-outline" size="16" class="activity-success" />
+              <span class="activity-empty-summary-label">{{ group.label }}</span>
+              <VIcon :icon="isSummaryExpanded(group.key) ? 'mdi-chevron-down' : 'mdi-chevron-right'" size="16" />
+            </button>
+            <div
+              v-show="isSummaryExpanded(group.key)"
+              :id="`activity-empty-summary-${group.key}`"
+              class="activity-empty-chips"
+            >
+              <div v-for="date in group.dates" :key="date" class="activity-empty-entry">
+                <button
+                  type="button"
+                  class="activity-empty-chip"
+                  :aria-expanded="isCheckExpanded(date)"
+                  :aria-controls="`activity-check-${date}`"
+                  :aria-label="chipAriaLabel(date)"
+                  @click="toggleCheck(date)"
+                >
+                  {{ t('subscriptionActivity.emptyChip', { date: shortDateKey(date) }) }}
+                </button>
+                <div v-show="isCheckExpanded(date)" :id="`activity-check-${date}`" class="activity-check-detail">
+                  <span class="activity-check-time num">
+                    {{ t('subscriptionActivity.checkedAt', { time: checkedAtLabel(getDayState(date)) }) }}
+                  </span>
+                  <button type="button" class="activity-inline-retry" @click="recheckEmptyDay(date)">
+                    {{ t('subscriptionActivity.recheck') }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </template>
 
         <div v-if="!dailyMode && cursor" class="activity-load-more">
           <VBtn variant="tonal" size="small" :loading="loading" @click="loadEvents(true)">
@@ -1864,8 +2313,146 @@ onBeforeUnmount(() => {
   margin-block-end: 0.5rem;
 }
 
-.activity-day + .activity-day {
+.activity-day + .activity-day,
+.activity-day + .activity-empty-summary,
+.activity-empty-summary + .activity-day,
+.activity-empty-summary + .activity-empty-summary {
   margin-block-start: 1.25rem;
+}
+
+.activity-day {
+  scroll-margin-block-start: 1rem;
+}
+
+.activity-empty-guidance {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  border: 1px solid var(--mp-border);
+  border-radius: var(--app-control-radius);
+  background: var(--mp-list-group-bg);
+  color: var(--mp-muted-fg);
+  font-size: 0.75rem;
+  margin-block-end: 0.75rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.activity-day--status {
+  margin: 0;
+}
+
+.activity-day-list--status {
+  gap: 0;
+}
+
+.activity-status-line {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-block-size: 2rem;
+  padding: 0.25rem 0.5rem;
+}
+
+.activity-date-toggle--compact {
+  min-block-size: 2rem;
+  padding: 0.25rem 0.5rem;
+}
+
+.activity-status-text {
+  color: var(--mp-muted-fg);
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+.activity-inline-retry {
+  border: 0;
+  padding: 0.125rem 0.25rem;
+  background: none;
+  color: var(--mp-primary-fg);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.activity-inline-retry:focus-visible,
+.activity-empty-chip:focus-visible,
+.activity-empty-summary-toggle:focus-visible {
+  outline: 2px solid var(--mp-ring);
+  outline-offset: 2px;
+}
+
+.activity-empty-summary {
+  border: 1px dashed var(--mp-border);
+  border-radius: var(--app-control-radius);
+  background: var(--mp-list-group-bg);
+}
+
+.activity-empty-summary-toggle {
+  display: flex;
+  align-items: center;
+  border: 0;
+  border-radius: var(--app-control-radius);
+  background: transparent;
+  color: var(--mp-muted-fg);
+  font: inherit;
+  gap: 0.5rem;
+  inline-size: 100%;
+  min-block-size: 2.25rem;
+  padding: 0.25rem 0.75rem;
+  text-align: start;
+}
+
+.activity-empty-summary-label {
+  flex: 1;
+  min-inline-size: 0;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.activity-empty-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  padding: 0 0.75rem 0.625rem;
+}
+
+.activity-empty-entry {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-inline-size: 0;
+}
+
+.activity-empty-chip {
+  border: 1px solid var(--mp-border);
+  border-radius: var(--app-control-radius);
+  background: var(--mp-surface);
+  color: var(--mp-fg);
+  font: inherit;
+  font-size: 0.75rem;
+  min-block-size: 1.75rem;
+  padding: 0.125rem 0.5rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.activity-check-detail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--mp-muted-fg);
+  font-size: 0.75rem;
+  padding: 0.25rem 0.25rem 0.25rem 0.5rem;
+}
+
+.activity-check-time {
+  font-size: 0.75rem;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 
 .activity-date {
@@ -2464,6 +3051,11 @@ onBeforeUnmount(() => {
   min-block-size: 6rem;
 }
 
+/* 仅压缩空日期处的内联空状态，其他用途仍保留原有留白。 */
+.activity-day-list .activity-empty--inline {
+  min-block-size: 2.5rem;
+}
+
 .activity-load-more {
   padding-block: 1rem 0.25rem;
   text-align: center;
@@ -2641,6 +3233,26 @@ onBeforeUnmount(() => {
   .activity-site-toggle,
   .activity-rules {
     inline-size: 100%;
+  }
+}
+
+@media (width < 768px) {
+  /* 视觉高度保持 40-44px，同时让摘要条与 chip 的可点击热区达到 44px。 */
+  .activity-empty-summary-toggle,
+  .activity-empty-chip,
+  .activity-inline-retry {
+    min-block-size: 2.75rem;
+  }
+
+  .activity-empty-chip {
+    padding: 0.375rem 0.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .activity-empty-summary,
+  .activity-empty-chip {
+    transition: none;
   }
 }
 </style>

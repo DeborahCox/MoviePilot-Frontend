@@ -606,6 +606,12 @@ export interface MediaInfo {
   poster_path?: string
   // 评分
   vote_average?: number
+  // IMDb 聚合评分（十分制）
+  imdbRating?: number
+  // 电影成本（USD）
+  budget?: number
+  // 收入（USD）
+  revenue?: number
   // 描述
   overview?: string
   // 媒体库目录分类
@@ -2007,8 +2013,8 @@ export interface User {
   is_active: boolean
   // 是否管理员
   is_superuser: boolean
-  // 头像
-  avatar: string
+  // 头像（后端为 Optional[str]，未设置时为 null）
+  avatar?: string | null
   // 是否开启二次验证
   is_otp: boolean
   // 用户权限 json
@@ -2092,6 +2098,30 @@ export interface DashboardSystemInfo {
   runtime: number
   // MoviePilot 后端版本
   version: string
+}
+
+// 仪表盘最近整理条目：只包含展示所需字段，不暴露源文件路径等管理信息
+export interface DashboardRecentImport {
+  // 整理记录标识
+  id: number
+  // 媒体标题
+  title?: string | null
+  // 年份
+  year?: string | null
+  // 海报地址
+  image?: string | null
+  // 媒体类型
+  type?: string | null
+  // 季
+  seasons?: string | null
+  // 集
+  episodes?: string | null
+  // 完成时间
+  date?: string | null
+  // 文件大小，单位为字节
+  size?: number | null
+  // 音乐规格摘要
+  audio_specs?: string | null
 }
 
 // 下载器信息
@@ -2381,6 +2411,8 @@ export interface DownloaderConf {
   enabled: boolean
   // 路径映射
   path_mapping?: Array<[storagePath: string, downloadPath: string]>
+  // 允许的用户，为空时所有用户可用
+  allowed_users?: string[]
 }
 
 // 通知配置
@@ -2461,6 +2493,8 @@ export interface MediaServerConf {
   sync_libraries?: string[]
   // 自动同步间隔（小时），为空时使用旧全局配置
   sync_interval?: number | null
+  // 允许的用户，为空时所有用户可用
+  allowed_users?: string[]
 }
 
 // 不包含连接配置和凭据的媒体服务器选择项

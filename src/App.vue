@@ -26,6 +26,7 @@ import {
 import { useHolidayEffect } from '@/composables/useHolidayEffect'
 import { isHolidayLayerExcludedRoute, printConsoleEasterEgg } from '@/utils/holiday'
 import { completeLaunchLoading } from '@/composables/useLaunchLoading'
+import { useImageHostPreconnect } from '@/composables/useImageHostPreconnect'
 import { usePWA } from '@/composables/usePWA'
 import '@/styles/themes/glass.scss'
 import { nativeChromeActive } from '@/native/layout'
@@ -43,6 +44,8 @@ import { loadModuleCatalog } from '@/composables/useModuleCatalog'
 import { loadStorageCatalog } from '@/composables/useStorageOptions'
 import { useAppActivityLifecycle } from '@/composables/useAppActivityLifecycle'
 import { useGlassWallpaperTransaction } from '@/composables/useGlassWallpaperTransaction'
+import type { ContentBackdropKind } from '@/composables/useContentBackdrop'
+import { contentBackdropKind, contentBackdropUrl, hasContentBackdrop } from '@/composables/useContentBackdrop'
 import {
   isChromiumFixedShellBackplateBrowser,
   provideGlassFixedShellBackplate,
@@ -181,6 +184,10 @@ const serverConnectionProbe = useServerConnectionProbe({
 // 全局设置store
 const globalSettingsStore = useGlobalSettingsStore()
 
+// 用户可把 TMDB_IMAGE_DOMAIN 改成镜像站，此时 index.html 里的静态预热就失效了，这里按实际域名补一条。
+// 默认值仍是 image.tmdb.org 时，注入会被已有的静态 link 判重吃掉，属于预期。
+useImageHostPreconnect(() => globalSettingsStore.globalSettings?.TMDB_IMAGE_DOMAIN)
+
 // 背景图片
 const backgroundImages = ref<string[]>([])
 const backgroundLayers = ref(createLoginBackgroundLayers())
@@ -224,6 +231,25 @@ const isDarkTheme = computed(() => globalTheme.current.value.dark)
 const effectiveGlassSettings = useEffectiveGlassSettings()
 const isInitialRouteReady = ref(false)
 const isLoginWallpaperRoute = computed(() => !isLogin.value && route.path === LOGIN_WALLPAPER_ROUTE)
+/** 详情页用自己的大海报满铺整页；其余页面继续显示用户壁纸。 */
+const isContentFocusRoute = computed(() => {
+  // 去掉尾斜杠再比较，避免 /media/ 这类写法漏判；不用正则，避免回溯开销。
+  let path = route.path
+  while (path.endsWith('/')) path = path.slice(0, -1)
+  if (!path) path = '/'
+  return path === '/media' || path.startsWith('/music/')
+})
+const shouldRenderContentBackdrop = computed(
+  () => isContentFocusRoute.value && hasContentBackdrop.value && isGlassTheme.value && isDarkTheme.value,
+)
+/** 已解码、允许进入可见层的详情页满铺图；空串表示当前应显示用户壁纸。 */
+const committedContentBackdrop = ref('')
+/** 与已提交图片同批生效的取景类型：提前切换会让仍在显示的壁纸先被模糊成一片。 */
+const committedContentBackdropKind = ref<ContentBackdropKind>('backdrop')
+const contentBackdropSceneActive = computed(() => Boolean(committedContentBackdrop.value))
+/** 详情页换图用 3000ms（用户要求的缓慢场景过渡）；壁纸轮播继续用 1500ms，互不影响。 */
+const CONTENT_BACKDROP_CROSSFADE_DURATION_MS = 3000
+const contentCrossfadeDuration = ref<string | undefined>(undefined)
 const shouldShowMainBackgroundWallpaper = computed(() =>
   shouldDisplayMainBackgroundWallpaper({
     isAuthenticated: Boolean(isLogin.value),
@@ -288,9 +314,15 @@ const shouldLoadBackgroundImages = computed(() =>
   }),
 )
 const activeBackgroundImage = computed(() =>
-  shouldLoadBackgroundImages.value ? (backgroundImages.value[activeImageIndex.value] ?? '') : '',
+  contentBackdropSceneActive.value
+    ? committedContentBackdrop.value
+    : shouldLoadBackgroundImages.value
+      ? (backgroundImages.value[activeImageIndex.value] ?? '')
+      : '',
 )
-const renderedBackgroundLayers = computed(() => (shouldLoadBackgroundImages.value ? backgroundLayers.value : []))
+const renderedBackgroundLayers = computed(() =>
+  shouldLoadBackgroundImages.value || contentBackdropSceneActive.value ? backgroundLayers.value : [],
+)
 const getOpticalBackgroundImage = (imageUrl: string) => imageUrl
 const getPreparedBackgroundImage = (imageUrl: string) => backgroundDisplayImages.value[imageUrl] ?? imageUrl
 const getPreparedOpticalBackgroundImage = (imageUrl: string) =>
@@ -511,6 +543,9 @@ function handleOpticalWallpaperActivationFailed(_url: string, revision: number) 
 
 // 重置背景图交叉淡入淡出状态。
 function resetBackgroundCrossfade() {
+  // 详情页满铺场景自行管理双槽位与过渡：重建会打断正在进行的淡入并留下半提交状态。
+  if (contentBackdropSceneActive.value) return
+
   clearBackgroundCrossfadeTimer()
   previousImageIndex.value = null
   isBackgroundCrossfading.value = false
@@ -518,11 +553,50 @@ function resetBackgroundCrossfade() {
   backgroundLayers.value = createLoginBackgroundLayers(activeBackgroundImage.value)
 }
 
+/** 用双槽位交叉淡化替换整个背景场景：新图先入隐藏槽位，下一帧交换职责让 CSS 从 0 淡入。 */
+function crossfadeBackgroundScene(nextUrl: string, durationMs: number) {
+  if (!nextUrl) return
+
+  clearBackgroundCrossfadeTimer()
+
+  // 冷启动（此前没有任何可见背景）没有可淡出的对象，直接落到目标图，避免从空槽位淡入。
+  if (!backgroundLayers.value.some(layer => layer.url)) {
+    backgroundLayers.value = createLoginBackgroundLayers(nextUrl)
+    previousImageIndex.value = null
+    isBackgroundCrossfading.value = false
+    contentCrossfadeDuration.value = undefined
+    return
+  }
+
+  // 打断在途过渡时槽位可能停在 active/previous，先归位出 standby，否则新图无处安放会直接不切。
+  const baseLayers = backgroundLayers.value.some(layer => layer.role === 'standby')
+    ? backgroundLayers.value
+    : settleLoginBackgroundLayers(backgroundLayers.value)
+
+  contentCrossfadeDuration.value = `${durationMs}ms`
+  backgroundLayers.value = prepareLoginBackgroundLayer(baseLayers, nextUrl)
+  backgroundCrossfadeStartedAt.value = performance.now()
+  isBackgroundCrossfading.value = true
+  // 让隐藏槽位先完成一次绘制，角色交换后 CSS 过渡才会真正从 opacity 0 起步，否则会瞬切。
+  requestAnimationFrame(() => {
+    backgroundLayers.value = activateLoginBackgroundLayer(backgroundLayers.value)
+    backgroundCrossfadeTimer = window.setTimeout(() => {
+      backgroundLayers.value = settleLoginBackgroundLayers(backgroundLayers.value)
+      isBackgroundCrossfading.value = false
+      contentCrossfadeDuration.value = undefined
+      backgroundCrossfadeTimer = null
+    }, durationMs)
+  })
+}
+
 // 切换期保留上一张背景的渲染状态，避免图片合成层重建时露出透明底。
 function activateBackgroundImage(nextIndex: number, startedAt = performance.now()) {
+  // 详情页满铺场景优先：轮播不得把当前媒体的图换成用户壁纸。
+  if (contentBackdropSceneActive.value) return
   if (nextIndex === activeImageIndex.value) return
 
   clearBackgroundCrossfadeTimer()
+  contentCrossfadeDuration.value = undefined
   backgroundLayers.value = prepareLoginBackgroundLayer(backgroundLayers.value, backgroundImages.value[nextIndex] ?? '')
   previousImageIndex.value = activeImageIndex.value
   isBackgroundCrossfading.value = true
@@ -537,6 +611,96 @@ function activateBackgroundImage(nextIndex: number, startedAt = performance.now(
     backgroundCrossfadeTimer = null
   }, remainingDuration)
 }
+
+let contentBackdropCommitToken = 0
+/** 满铺图是环境底图、3 秒后才淡入；推迟取数把首屏带宽先让给海报。 */
+const CONTENT_BACKDROP_DEFER_MS = 700
+let contentBackdropDeferTimer: number | null = null
+let contentBackdropDeferResolve: ((stillCurrent: boolean) => void) | null = null
+
+/** 立即作废延迟窗口：清定时器并把等待方以「已失效」唤醒，不留下挂起的 Promise。 */
+function cancelContentBackdropDefer() {
+  if (contentBackdropDeferTimer !== null) {
+    window.clearTimeout(contentBackdropDeferTimer)
+    contentBackdropDeferTimer = null
+  }
+
+  const resolvePending = contentBackdropDeferResolve
+  contentBackdropDeferResolve = null
+  resolvePending?.(false)
+}
+
+/** 延迟窗口内若已换片或离开页面，回执立即作废，不再发起预载。 */
+function waitContentBackdropDefer(token: number) {
+  // 同一时刻只允许一个延迟窗口，连续切片不会堆出多个定时器并发预载。
+  cancelContentBackdropDefer()
+
+  return new Promise<boolean>(resolve => {
+    contentBackdropDeferResolve = resolve
+    contentBackdropDeferTimer = window.setTimeout(() => {
+      contentBackdropDeferTimer = null
+      contentBackdropDeferResolve = null
+      resolve(token === contentBackdropCommitToken)
+    }, CONTENT_BACKDROP_DEFER_MS)
+  })
+}
+
+/** 从详情页满铺图退回用户壁纸；没有可用壁纸时保持现状，绝不切到空背景。 */
+function revertContentBackdropScene() {
+  cancelContentBackdropDefer()
+  if (!contentBackdropSceneActive.value) return
+
+  const wallpaperUrl = backgroundImages.value[activeImageIndex.value] ?? ''
+  if (!wallpaperUrl) return
+
+  contentBackdropCommitToken += 1
+  committedContentBackdrop.value = ''
+  committedContentBackdropKind.value = 'backdrop'
+  crossfadeBackgroundScene(wallpaperUrl, CONTENT_BACKDROP_CROSSFADE_DURATION_MS)
+}
+
+/**
+ * 详情页满铺图与用户壁纸之间的双向切换：一律先解码再提交，走同一套双槽位交叉淡化。
+ * 任何时刻都保留一张可见背景，加载失败则维持当前场景，绝不切到空图。
+ */
+watch(
+  () => (shouldRenderContentBackdrop.value ? contentBackdropUrl.value : ''),
+  async url => {
+    // 详情页之间跳转时新页面先注册再卸载旧页面；注册空窗期不能退回壁纸，否则会多闪一次。
+    if (!url && isContentFocusRoute.value && isGlassTheme.value && isDarkTheme.value) return
+
+    if (!url) {
+      revertContentBackdropScene()
+      return
+    }
+
+    if (url === committedContentBackdrop.value) return
+
+    const token = ++contentBackdropCommitToken
+    // 先把首屏带宽让给海报：延迟窗口内换片或离开页面时回执失效，不再发起预载。
+    const stillCurrent = await waitContentBackdropDefer(token)
+    if (!stillCurrent) return
+
+    const ready = await preloadImage(url)
+    // 期间又换了图或离开了详情页，丢弃这次迟到的结果。
+    if (token !== contentBackdropCommitToken) return
+    // 解码失败保持当前场景，不回退到空背景。
+    if (!ready) return
+
+    committedContentBackdrop.value = url
+    committedContentBackdropKind.value = contentBackdropKind.value
+    crossfadeBackgroundScene(url, CONTENT_BACKDROP_CROSSFADE_DURATION_MS)
+  },
+)
+
+// 壁纸晚于详情页图就绪时补一次回退，避免离开详情页后停在上一张海报上。
+watch(
+  () => backgroundImages.value[activeImageIndex.value] ?? '',
+  wallpaperUrl => {
+    if (!wallpaperUrl || shouldRenderContentBackdrop.value) return
+    revertContentBackdropScene()
+  },
+)
 
 // 获取背景图片列表；只有选出实际可用的首图后才提交到可见状态。
 async function fetchBackgroundImages() {
@@ -1098,6 +1262,7 @@ onUnmounted(() => {
   window.removeEventListener(BROWSER_PUSH_REVOKE_WARNING_EVENT, showBrowserPushRevocationWarning)
   // 清除背景轮换定时器
   stopBackgroundLoading()
+  cancelContentBackdropDefer()
   clearBackgroundRotationGrace()
   if (authenticatedStateTimer) {
     window.clearTimeout(authenticatedStateTimer)
@@ -1118,6 +1283,7 @@ onUnmounted(() => {
     class="app-wrapper"
     :class="{
       'app-wrapper--background-transition': isBackgroundCrossfading,
+      'app-wrapper--content-focus': contentBackdropSceneActive,
       'app-wrapper--decorative-motion-paused': !allowsDecorativeMotion,
       'app-wrapper--login-glass-high':
         isLoginWallpaperRoute && loginVisualProfile === 'glass' && opticalQuality !== 'css',
@@ -1125,10 +1291,12 @@ onUnmounted(() => {
       'app-wrapper--render-throttled': isRenderThrottled,
     }"
     :data-app-activity-state="appActivityState"
+    :data-content-backdrop="contentBackdropSceneActive ? committedContentBackdropKind : undefined"
+    :style="{ '--background-crossfade-duration': contentCrossfadeDuration }"
   >
     <!-- 登录页与业务页面共用玻璃动态壁纸场景。 -->
     <div
-      v-if="shouldLoadBackgroundImages && backgroundImages.length > 0"
+      v-if="(shouldLoadBackgroundImages && backgroundImages.length > 0) || contentBackdropSceneActive"
       class="background-container"
       :class="{
         'is-glass-theme': shouldUseGlassBackgroundTreatment,
@@ -1234,7 +1402,24 @@ onUnmounted(() => {
   inset-block-start: 0;
   inset-inline-start: 0;
   opacity: 0;
-  transition: opacity 1.5s ease;
+  transition:
+    opacity var(--background-crossfade-duration, 1.5s) ease,
+    filter var(--background-crossfade-duration, 1.5s) ease,
+    background-position var(--background-crossfade-duration, 1.5s) ease;
+
+  // 详情页压暗专用层：渐变常驻，场景切换只改 opacity，避免 background 不可过渡造成硬切。
+  &::before {
+    position: absolute;
+    // ::before 在 img 之前参与绘制，必须提层才能盖住 background-image__source。
+    z-index: 1;
+    block-size: 100%;
+    inline-size: 100%;
+    inset: 0;
+    content: '';
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--background-crossfade-duration, 1.5s) ease;
+  }
 
   &::after {
     position: absolute;
@@ -1244,6 +1429,7 @@ onUnmounted(() => {
     inline-size: 100%;
     inset-block-start: 0;
     inset-inline-start: 0;
+    transition: opacity var(--background-crossfade-duration, 1.5s) ease;
   }
 
   &.active {
@@ -1350,6 +1536,155 @@ html[data-glass-color-scheme='light'] .background-container.is-glass-theme .back
     --glass-light-wallpaper-veil,
     linear-gradient(180deg, rgba(255, 255, 255, 0.3) 0%, rgba(255, 255, 255, 0.1) 100px, rgba(255, 255, 255, 0) 210px)
   );
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+   详情页满铺大海报（仅 /media 与 /music/*）
+   图源由详情页注册进来替代全站壁纸；压暗到综合 0.30~0.40，只做环境底图。
+   暗色三档统一到同一绝对曝光，避免用户切换 clear/tinted/frosted 时明暗跳变。
+   --glass-wallpaper-brightness 是内联在 .background-image 自身上的，所以系数
+   必须写在同一元素上，否则 var() 会按 fallback 解析导致系数失效。
+   ───────────────────────────────────────────────────────────────────────── */
+
+// 三档深色渐变的数值原样保留，但只按外观挂在 ::before 上：background 本身不可过渡，
+// 让渐变常驻、场景切换仅淡入 opacity，进退详情页才都是渐变而不是首帧硬切。
+// 深色 clear（默认）：0.86 × 0.62 ≈ 0.53
+html:where(:not([data-glass-color-scheme='light']))
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::before {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 34%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 30%) 16%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 44%) 58%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 62%) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 38%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 8%) 42%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 12%) 100%
+    );
+}
+
+// 深色 tinted：0.85 × 0.63 ≈ 0.54
+html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::before {
+  background:
+    linear-gradient(
+      180deg,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 34%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 30%) 16%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 46%) 58%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 64%) 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 38%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 10%) 42%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 14%) 100%
+    );
+}
+
+// 深色 frosted：0.82 × 0.65 ≈ 0.53
+html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::before {
+  background:
+    linear-gradient(
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 40%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 62%) 100%
+    ),
+    rgba(var(--glass-material-rgb, 13, 14, 17), 8%);
+}
+
+// 进入详情场景：压暗层淡入，原有浅遮罩同步淡出，最终仍是单层遮罩（数值与旧实现一致）。
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::before {
+  opacity: 1;
+}
+
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous)::after {
+  opacity: 0;
+}
+
+// 深色 clear（默认）：0.86 × 0.62 ≈ 0.53
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.62)) saturate(0.8) contrast(0.98);
+}
+
+// 深色 tinted：0.85 × 0.63 ≈ 0.54
+html[data-glass-appearance='tinted']:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper.app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.85) * 0.63)) saturate(0.82) contrast(0.98);
+}
+
+// 深色 frosted：0.82 × 0.65 ≈ 0.53
+html[data-glass-appearance='frosted']:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper.app-wrapper--content-focus
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 28%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.82) * 0.65)) saturate(0.84);
+}
+
+// 竖版海报兜底：满铺会被 cover 裁得只剩一条，改用大半径模糊当氛围底，形状失真反而不明显。
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus[data-content-backdrop='poster']
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 24%;
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.5)) saturate(0.72) contrast(0.96) blur(24px);
+}
+
+// 音乐页方图 / 艺人纵向图：同理，模糊半径再大一档。
+html:where(:not([data-glass-color-scheme='light']))
+  .app-wrapper--content-focus[data-content-backdrop='square']
+  .background-container.is-glass-theme
+  .background-image:is(.active, .previous) {
+  background-position: center 32%;
+  // 方图多为高对比构图（放射线、大字）且会被放大数倍，压低对比并加大模糊，避免条纹在整页上形成噪声。
+  filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.46)) saturate(0.62) contrast(0.9) blur(32px);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  // 强遮罩同样常驻 ::before，!important 保留原有覆盖强度；只在 content-focus 淡入。
+  html:not([data-glass-color-scheme='light'])
+    .background-container.is-glass-theme
+    .background-image:is(.active, .previous)::before {
+    background: linear-gradient(
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 72%) 0%,
+      rgba(var(--glass-wallpaper-shade-rgb, 7, 8, 10), 80%) 100%
+    ) !important;
+  }
+
+  html:not([data-glass-color-scheme='light'])
+    .app-wrapper--content-focus
+    .background-container.is-glass-theme
+    .background-image:is(.active, .previous) {
+    filter: brightness(calc(var(--glass-wallpaper-brightness, 0.86) * 0.3)) saturate(0.6) contrast(0.96) !important;
+  }
+
+  html:not([data-glass-color-scheme='light'])
+    .app-wrapper--content-focus
+    .background-container.is-glass-theme
+    .background-image:is(.active, .previous)::before {
+    opacity: 1 !important;
+  }
 }
 
 .app-wrapper--decorative-motion-paused {

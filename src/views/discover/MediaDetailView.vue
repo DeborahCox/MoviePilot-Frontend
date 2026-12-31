@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { getSharedConfiguration } from '@/api/configuration'
+import { hasFeaturePermission, PERMISSION_FEATURE } from '@/utils/permission'
 import { getMediaSubscribeStatusKey, getMediaStatus, getMediaSubscribedSeasons } from '@/api/mediaStatus'
+import { listMediaServerClients } from '@/api/mediaServer'
+import type { MediaServerClient } from '@/api/types'
 import { getSharedData, invalidateSharedData, invalidateSharedDataKey } from '@/utils/sharedDataCache'
 import { useToast } from 'vue-toastification'
 import { nativeChromeActive } from '@/native/layout'
@@ -31,12 +34,15 @@ import { isNullOrEmptyObject } from '@/@core/utils'
 import { useUserStore } from '@/stores'
 import { useTheme } from 'vuetify'
 import { useI18n } from 'vue-i18n'
+import { useMediaQuery } from '@vueuse/core'
 import { buildUserPermissionContext, hasMediaSubscribePermission, hasPermission } from '@/utils/permission'
 import { useGlobalSettingsStore } from '@/stores'
 import { openMediaServerItem, openDoubanApp } from '@/utils/appDeepLink'
 import { openSharedDialog } from '@/composables/useSharedDialog'
 import { isLocalServer } from '@/utils/localLibrary'
 import { getDisplayImageUrl, getTmdbImageUrl } from '@/utils/imageUtils'
+import { clearContentBackdrop, setContentBackdrop } from '@/composables/useContentBackdrop'
+import type { ContentBackdropKind } from '@/composables/useContentBackdrop'
 import {
   getMediaSubscribeId,
   getMediaSubscribeIdentity,
@@ -48,7 +54,7 @@ import {
 const SearchSiteDialog = defineAsyncComponent(() => import('@/components/dialog/SearchSiteDialog.vue'))
 
 // 国际化
-const { t } = useI18n()
+const { t, locale } = useI18n()
 
 const $toast = useToast()
 
@@ -246,6 +252,41 @@ async function lookupTmdbMapping() {
 const existsItemId = ref('')
 const existsServer = ref('')
 
+// 已启用的媒体服务器名称与类型，用于判断入库条目是否落在 Plex 上
+const mediaServerClients = ref<MediaServerClient[]>([])
+
+async function loadMediaServerClients() {
+  if (mediaServerClients.value.length) return
+  try {
+    mediaServerClients.value = await listMediaServerClients()
+  } catch (error) {
+    console.error(error)
+  }
+}
+
+// 仅当入库条目所在的媒体服务器是 Plex 时，才展示 Plex 来源图标
+const plexItemExists = computed(() => {
+  if (!existsItemId.value) return false
+  const clients = mediaServerClients.value
+  if (!clients.length) return false
+  if (existsServer.value) {
+    const client = clients.find(item => item.name === existsServer.value)
+    return client?.type === 'plex'
+  }
+  // 后端未回传服务器名时，只有唯一 Plex 实例才能确定归属
+  return clients.filter(item => item.type === 'plex').length === 1
+})
+
+// 点击 Plex 图标：电影直接打开播放页，电视剧先选集
+function handlePlexSourceClick() {
+  if (!existsItemId.value) return
+  if (mediaDetail.value.type === '电视剧') {
+    void openPlayEpisodePicker()
+    return
+  }
+  void playMediaServerItem(existsItemId.value, mediaDetail.value.title || '', undefined, undefined, existsServer.value)
+}
+
 // 详情与媒体库状态是异步加载的，按当前可用操作数固定辅助按钮列数，避免初始化视口变化导致换行。
 const hasSubscribeAction = computed(
   () => canSubscribe.value && (mediaDetail.value.type === '电影' || hasMediaIdentity()),
@@ -372,6 +413,10 @@ function openSearchSiteDialog() {
 
 // 查询与当前媒体类型兼容的站点
 async function querySites() {
+  if (!hasFeaturePermission(userPermissions.value, PERMISSION_FEATURE.MANAGE_SITE, 'manage')) {
+    allSites.value = []
+    return
+  }
   try {
     const mediaType = mediaDetail.value.type === '电视剧' ? 'tv' : 'movie'
     const data: Site[] = await getSharedConfiguration(`site/media/${mediaType}`)
@@ -500,6 +545,8 @@ async function checkExists() {
     if (result.legacyFailures?.exists) throw new Error(result.legacyFailures.exists)
     existsItemId.value = result.item_id || ''
     existsServer.value = result.server || ''
+    // 已入库才需要知道媒体服务器类型，用于展示 Plex 来源图标
+    if (existsItemId.value) void loadMediaServerClients()
   } catch (error) {
     if (!isApiRequestCancellation(error)) console.error(error)
   }
@@ -810,6 +857,33 @@ function getAniListLink() {
   return `https://anilist.co/anime/${mediaDetail.value.anilist_id}`
 }
 
+// 用于无站点 ID 的数据源（Trakt/Simkl/Letterboxd）做标题检索
+const searchSourceTitle = computed(() => mediaDetail.value.original_title || mediaDetail.value.title || '')
+
+// 拼装豆瓣地址：有条目 ID 时直达，否则回退标题检索
+function getDoubanLink() {
+  const doubanId = mediaDetail.value.douban_id
+  if (doubanId) return `https://movie.douban.com/subject/${doubanId}/`
+  return `https://movie.douban.com/subject_search?search_text=${encodeURIComponent(searchSourceTitle.value)}`
+}
+
+// 拼装 Trakt 地址：有 IMDb ID 时直达条目，否则回退标题检索
+function getTraktLink() {
+  const imdbId = mediaDetail.value.imdb_id
+  if (imdbId) return `https://trakt.tv/search/imdb/${imdbId}`
+  return `https://trakt.tv/search?query=${encodeURIComponent(searchSourceTitle.value)}`
+}
+
+// 拼装 Simkl 地址（无站点 ID 字段，使用标题检索）
+function getSimklLink() {
+  return `https://simkl.com/search/?q=${encodeURIComponent(searchSourceTitle.value)}`
+}
+
+// 拼装 Letterboxd 地址（无 slug 字段，使用标题检索）
+function getLetterboxdLink() {
+  return `https://letterboxd.com/search/${encodeURIComponent(searchSourceTitle.value)}/`
+}
+
 // 拼装集图片地址
 function getEpisodeImage(stillPath: string) {
   if (!stillPath) return ''
@@ -834,6 +908,40 @@ const getBackdropUrl: Ref<string> = computed(() => {
   const url = mediaDetail.value.backdrop_path ?? ''
   return getDisplayImageUrl(url, globalSettings.GLOBAL_IMAGE_CACHE)
 })
+
+// 背景取景随断点下移：桌面多留上方空间，中屏与移动端更早避开五官。
+const isDesktopViewport = useMediaQuery('(min-width: 1280px)')
+const isTabletViewport = useMediaQuery('(min-width: 768px)')
+const backdropPosition = computed(() => {
+  if (isDesktopViewport.value) return 'center 28%'
+  if (isTabletViewport.value) return 'center 26%'
+  return 'center 24%'
+})
+
+// 深色玻璃下背景带由 App 外壳的满铺大海报接管；同一张图两层同屏会因 cover 缩放不同而错位。
+const usesFullBleedBackdrop = computed(() => isGlassTheme.value && theme.current.value.dark)
+
+// 有横版剧照用剧照满铺；没有则退回竖版海报（走更强的模糊，避免裁得很难看）。
+const contentBackdropSource = computed(() => getBackdropUrl.value || getPosterUrl.value)
+const contentBackdropKind = computed<ContentBackdropKind>(() => (getBackdropUrl.value ? 'backdrop' : 'poster'))
+// 记住本实例注册过的 URL：路由切换时新页面会先挂载并注册，旧页面的卸载只能清自己那张。
+let registeredBackdropUrl = ''
+watch(
+  contentBackdropSource,
+  url => {
+    if (url) {
+      registeredBackdropUrl = url
+      setContentBackdrop(url, contentBackdropKind.value)
+      return
+    }
+    clearContentBackdrop(registeredBackdropUrl)
+    registeredBackdropUrl = ''
+  },
+  { immediate: true },
+)
+// 页面可能被 keep-alive：停用与卸载都要交还背景，避免上一个详情页的图留在别的路由上。
+onDeactivated(() => clearContentBackdrop(registeredBackdropUrl))
+onUnmounted(() => clearContentBackdrop(registeredBackdropUrl))
 
 // 获取发行国家名称
 const getProductionCountries = computed(() => {
@@ -860,6 +968,158 @@ const getEarliestDigitalReleaseDate = computed(() => getEarliestReleaseDateByTyp
 
 // 获取最早实体发行日期
 const getEarliestPhysicalReleaseDate = computed(() => getEarliestReleaseDateByType(5))
+
+// 金额固定按美元展示，避免随界面语言切换成当地货币符号
+function formatCurrency(value?: number) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+  const formatted = new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value)
+  // en-US 的 USD 符号仅为 "$"，目标卡片要求显示 "US$"
+  return formatted.startsWith('$') ? `US${formatted}` : formatted
+}
+
+// 源日期为本地日历日期，手动拆分以避免 UTC 解析导致跨时区差一天
+function formatDate(dateStr?: string) {
+  if (!dateStr) return ''
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr)
+  if (!match) return ''
+  const date = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+  if (Number.isNaN(date.getTime())) return ''
+  return new Intl.DateTimeFormat(locale.value, {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  }).format(date)
+}
+
+// 地区码转本地化名称（zh-CN：GB → 英国）
+function getRegionName(code?: string) {
+  const iso = (code ?? '').toUpperCase()
+  if (!/^[A-Z]{2}$/.test(iso)) return ''
+  try {
+    const name = new Intl.DisplayNames([locale.value], { type: 'region' }).of(iso)
+    return name && name !== iso ? name : iso
+  } catch {
+    return iso
+  }
+}
+
+// 非标准/历史遗留语言码兜底映射（TMDB 部分条目使用 cn 等码，Intl.DisplayNames 解析不到）
+const LANGUAGE_CODE_ALIASES: Record<string, string> = {
+  cn: 'zh', // 中文（TMDB 旧数据）
+  tw: 'zh', // 中文（台湾繁体）
+  hk: 'zh', // 中文（香港）
+}
+
+// 语言码转本地化名称（zh-CN：en → 英语）
+function getLanguageName(code?: string) {
+  if (!code) return ''
+  const normalized = LANGUAGE_CODE_ALIASES[code.toLowerCase()] ?? code
+  try {
+    const name = new Intl.DisplayNames([locale.value], { type: 'language' }).of(normalized)
+    return name && name !== normalized ? name : normalized
+  } catch {
+    return normalized
+  }
+}
+
+// 评分条文案；无效评分返回空串，由模板 v-if 整体收敛
+const imdbRatingText = computed(() => {
+  const rating = mediaDetail.value.imdbRating
+  return typeof rating === 'number' && rating > 0 && rating <= 10 ? rating.toFixed(1) : ''
+})
+
+const tmdbRatingText = computed(() => {
+  const rating = mediaDetail.value.vote_average
+  return typeof rating === 'number' && rating > 0 ? `${Math.round(rating * 10)}%` : ''
+})
+
+const doubanRatingText = computed(() => {
+  const rating = mediaDetail.value.vote_average
+  return typeof rating === 'number' && Number.isFinite(rating) && rating > 0 && rating <= 10 ? rating.toFixed(1) : ''
+})
+
+const hasRating = computed(() => Boolean(imdbRatingText.value || tmdbRatingText.value))
+
+const revenueText = computed(() => formatCurrency(mediaDetail.value.revenue))
+const budgetText = computed(() => formatCurrency(mediaDetail.value.budget))
+
+// 上映日期三行：院线首映 / 数字发行 / 实体发行
+const dateLines = computed(() => {
+  const lines: { key: string; icon: string; text: string; ariaLabel: string }[] = []
+  const theatrical = formatDate(mediaDetail.value.release_date || mediaDetail.value.first_air_date)
+  if (theatrical) {
+    lines.push({
+      key: 'theatrical',
+      icon: 'mdi-filmstrip',
+      text: theatrical,
+      ariaLabel: `${t('media.info.releaseDate')}·${theatrical}`,
+    })
+  }
+  const digital = getEarliestDigitalReleaseDate.value
+  const digitalDate = digital ? formatDate(digital.date) : ''
+  if (digitalDate) {
+    const region = getRegionName(digital?.iso_code)
+    lines.push({
+      key: 'digital',
+      icon: 'mdi-cloud-outline',
+      text: digitalDate,
+      ariaLabel: [t('media.info.digitalRelease'), region, digitalDate].filter(Boolean).join('·'),
+    })
+  }
+  const physical = getEarliestPhysicalReleaseDate.value
+  const physicalDate = physical ? formatDate(physical.date) : ''
+  if (physicalDate) {
+    const region = getRegionName(physical?.iso_code)
+    lines.push({
+      key: 'physical',
+      icon: 'mdi-copyright',
+      text: physicalDate,
+      ariaLabel: [t('media.info.physicalRelease'), region, physicalDate].filter(Boolean).join('·'),
+    })
+  }
+  return lines
+})
+
+// 出品国家：优先 TMDB 的 iso_3166_1，回退 origin_country，按 ISO 码去重
+const getProductionCountriesWithFlag = computed(() => {
+  const codes: string[] = []
+  const addCode = (code?: string) => {
+    const iso = (code ?? '').toUpperCase()
+    if (/^[A-Z]{2}$/.test(iso) && !codes.includes(iso)) codes.push(iso)
+  }
+  for (const country of mediaDetail.value.production_countries ?? []) {
+    addCode(country?.iso_3166_1)
+  }
+  for (const code of mediaDetail.value.origin_country ?? []) {
+    addCode(code)
+  }
+  return codes.map(iso => ({
+    iso,
+    name: getRegionName(iso),
+    flag: iso === 'GB' ? 'gb' : iso === 'US' ? 'us' : 'iso',
+  }))
+})
+
+// 任一事实行有值才渲染卡片主体；来源页脚恒渲染
+const hasVisibleFacts = computed(() =>
+  Boolean(
+    hasRating.value ||
+    mediaDetail.value.original_title ||
+    mediaDetail.value.original_name ||
+    mediaDetail.value.status ||
+    dateLines.value.length ||
+    revenueText.value ||
+    budgetText.value ||
+    mediaDetail.value.original_language ||
+    getProductionCountriesWithFlag.value.length ||
+    (mediaDetail.value.production_companies?.length ?? 0) > 0,
+  ),
+)
 
 // 计算存在状态的颜色
 function getExistColor(season: number) {
@@ -1157,11 +1417,17 @@ useNativePageHeader({
       'media-detail-glass': isGlassTheme,
     }"
   >
-    <template v-if="getBackdropUrl || getPosterUrl">
-      <div class="vue-media-back vue-media-back-image absolute left-0 top-0 w-full h-96">
-        <VImg class="h-96" position="top" :src="getBackdropUrl || getPosterUrl" cover />
+    <template v-if="(getBackdropUrl || getPosterUrl) && !usesFullBleedBackdrop">
+      <div
+        aria-hidden="true"
+        class="vue-media-back vue-media-back-image absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      >
+        <VImg class="h-64 md:h-72 xl:h-80" :position="backdropPosition" :src="getBackdropUrl || getPosterUrl" cover />
       </div>
-      <div class="vue-media-back vue-media-back-overlay absolute left-0 top-0 w-full h-96" />
+      <div
+        aria-hidden="true"
+        class="vue-media-back vue-media-back-overlay absolute left-0 top-0 w-full h-64 md:h-72 xl:h-80"
+      />
     </template>
     <div class="media-page">
       <VBtn
@@ -1302,7 +1568,7 @@ useNativePageHeader({
                 <a class="crew-name" :href="`${director.url}`" target="_blank">{{ director.name }}</a>
               </li>
             </ul>
-            <div class="mt-6">
+            <div class="mt-6" data-testid="media-source-links">
               <a
                 v-if="mediaDetail.tmdb_id || sharedTmdbMapping"
                 class="mb-2 mr-2 inline-flex last:mr-0"
@@ -1554,125 +1820,326 @@ useNativePageHeader({
           </div>
         </div>
         <div v-if="mediaDetail.tmdb_id" class="media-overview-right">
-          <div class="media-facts">
-            <div v-if="mediaDetail.vote_average" class="media-ratings">
-              <VRating v-model="mediaDetail.vote_average" density="compact" length="10" class="ma-2" readonly />
-            </div>
-            <div v-if="mediaDetail.tmdb_id" class="media-fact">
-              <span>ID</span>
-              <span class="media-fact-value num">{{ mediaDetail.tmdb_id }}</span>
-            </div>
-            <div v-if="mediaDetail.original_title || mediaDetail.original_name" class="media-fact">
-              <span>{{ t('media.info.originalTitle') }}</span>
-              <span class="media-fact-value">{{ mediaDetail.original_title || mediaDetail.original_name }}</span>
-            </div>
-            <div v-if="mediaDetail.status" class="media-fact">
-              <span>{{ t('media.info.status') }}</span>
-              <span class="media-fact-value">{{ mediaDetail.status }}</span>
-            </div>
-            <div v-if="mediaDetail.release_date || mediaDetail.first_air_date" class="media-fact">
-              <span>{{ t('media.info.releaseDate') }}</span>
-              <span class="media-fact-value num">
-                <span class="flex items-center justify-end">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke-width="1.5"
-                    stroke="currentColor"
-                    aria-hidden="true"
-                    class="h-4 w-4"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      d="M2.25 15a4.5 4.5 0 004.5 4.5H18a3.75 3.75 0 001.332-7.257 3 3 0 00-3.758-3.848 5.25 5.25 0 00-10.233 2.33A4.502 4.502 0 002.25 15z"
-                    />
-                  </svg>
-                  <span class="ml-1.5">{{ mediaDetail.release_date || mediaDetail.first_air_date }}</span>
-                </span>
-              </span>
-            </div>
-            <div v-if="mediaDetail.type === '电影' && getEarliestDigitalReleaseDate" class="media-fact">
-              <span>{{ t('media.info.digitalRelease') }}</span>
-              <span class="media-fact-value num">
-                <span class="flex items-center justify-end">
-                  <span
-                    class="inline-flex items-center justify-center h-[1.125rem] min-w-[1.125rem] px-0.5 text-mp-micro font-semibold text-current border border-current leading-none"
-                  >
-                    {{ getEarliestDigitalReleaseDate.iso_code }}
-                  </span>
-                  <span class="ml-1.5">{{ getEarliestDigitalReleaseDate.date.slice(0, 10) }}</span>
-                </span>
-              </span>
-            </div>
-            <div v-if="mediaDetail.type === '电影' && getEarliestPhysicalReleaseDate" class="media-fact">
-              <span>{{ t('media.info.physicalRelease') }}</span>
-              <span class="media-fact-value num">
-                <span class="flex items-center justify-end">
-                  <span
-                    class="inline-flex items-center justify-center h-[1.125rem] min-w-[1.125rem] px-0.5 text-mp-micro font-semibold text-current border border-current leading-none"
-                  >
-                    {{ getEarliestPhysicalReleaseDate.iso_code }}
-                  </span>
-                  <span class="ml-1.5">{{ getEarliestPhysicalReleaseDate.date.slice(0, 10) }}</span>
-                </span>
-              </span>
-            </div>
-            <div v-if="mediaDetail.original_language" class="media-fact">
-              <span>{{ t('media.info.originalLanguage') }}</span>
-              <span class="media-fact-value">{{ mediaDetail.original_language }}</span>
-            </div>
-            <div v-if="mediaDetail.production_countries" class="media-fact">
-              <span>{{ t('media.info.productionCountries') }}</span>
-              <span class="media-fact-value">
+          <div class="media-facts media-facts-tmdb">
+            <div v-if="hasVisibleFacts" class="media-facts-body">
+              <div
+                v-if="hasRating"
+                class="media-facts-rating"
+                role="group"
+                :aria-label="`${t('media.info.imdbRating')} / ${t('media.info.tmdbRating')}`"
+              >
                 <span
-                  v-for="country in getProductionCountries"
-                  :key="country"
-                  class="flex items-center justify-end text-end"
+                  v-if="imdbRatingText"
+                  class="media-facts-rating-item"
+                  role="group"
+                  :aria-label="`${t('media.info.imdbRating')} ${imdbRatingText}`"
                 >
-                  {{ country }}
+                  <span class="rating-badge-imdb" aria-hidden="true">IMDb</span>
+                  <span class="media-facts-score num">{{ imdbRatingText }}</span>
                 </span>
-              </span>
+                <span
+                  v-if="tmdbRatingText"
+                  class="media-facts-rating-item"
+                  role="group"
+                  :aria-label="`${t('media.info.tmdbRating')} ${tmdbRatingText}`"
+                >
+                  <svg
+                    width="36"
+                    height="16"
+                    viewBox="0 0 36 16"
+                    aria-hidden="true"
+                    focusable="false"
+                    class="rating-badge-tmdb"
+                  >
+                    <defs>
+                      <linearGradient id="tmdbRatingGradient" x1="0" y1="0" x2="1" y2="0">
+                        <stop offset="0" stop-color="#11B6DD" />
+                        <stop offset="1" stop-color="#86CCA6" />
+                      </linearGradient>
+                    </defs>
+                    <text x="0" y="8" fill="#86CCA6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                      TM
+                    </text>
+                    <rect x="17" y="1" width="18" height="6" rx="1" fill="#11B6DD" />
+                    <rect x="1" y="9" width="18" height="6" rx="1" fill="url(#tmdbRatingGradient)" />
+                    <text x="21" y="15" fill="#43C0C6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                      DB
+                    </text>
+                  </svg>
+                  <span class="media-facts-score num">{{ tmdbRatingText }}</span>
+                </span>
+              </div>
+              <div v-if="mediaDetail.original_title || mediaDetail.original_name" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.originalTitle') }}</span>
+                <span class="media-fact-value">{{ mediaDetail.original_title || mediaDetail.original_name }}</span>
+              </div>
+              <div v-if="mediaDetail.status" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.status') }}</span>
+                <span class="media-fact-value">{{ mediaDetail.status }}</span>
+              </div>
+              <div v-if="dateLines.length" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.releaseDate') }}</span>
+                <span class="media-fact-value date-stack">
+                  <span
+                    v-for="line in dateLines"
+                    :key="line.key"
+                    class="date-line"
+                    :aria-label="line.ariaLabel"
+                    :title="line.ariaLabel"
+                  >
+                    <VIcon :icon="line.icon" size="16" aria-hidden="true" />
+                    <span class="num">{{ line.text }}</span>
+                  </span>
+                </span>
+              </div>
+              <div v-if="revenueText" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.revenue') }}</span>
+                <span class="media-fact-value num">{{ revenueText }}</span>
+              </div>
+              <div v-if="budgetText" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.budget') }}</span>
+                <span class="media-fact-value num">{{ budgetText }}</span>
+              </div>
+              <div v-if="mediaDetail.original_language" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.originalLanguage') }}</span>
+                <span class="media-fact-value">{{ getLanguageName(mediaDetail.original_language) }}</span>
+              </div>
+              <div v-if="getProductionCountriesWithFlag.length" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.productionCountries') }}</span>
+                <span class="media-fact-value country-stack">
+                  <span v-for="country in getProductionCountriesWithFlag" :key="country.iso" class="country-line">
+                    <svg
+                      v-if="country.flag === 'gb'"
+                      class="country-flag"
+                      viewBox="0 0 60 36"
+                      aria-hidden="true"
+                      focusable="false"
+                    >
+                      <rect width="60" height="36" fill="#012169" />
+                      <path d="M0 0L60 36M60 0L0 36" stroke="#fff" stroke-width="7" />
+                      <path d="M0 0L60 36M60 0L0 36" stroke="#C8102E" stroke-width="3" />
+                      <path d="M30 0V36M0 18H60" stroke="#fff" stroke-width="11" />
+                      <path d="M30 0V36M0 18H60" stroke="#C8102E" stroke-width="6" />
+                    </svg>
+                    <span v-else-if="country.flag === 'us'" class="country-flag flag-us" aria-hidden="true" />
+                    <span v-else class="country-flag country-flag-iso" aria-hidden="true">{{ country.iso }}</span>
+                    <span>{{ country.name }}</span>
+                  </span>
+                </span>
+              </div>
+              <div v-if="getProductionCompanies?.length" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.productionCompanies') }}</span>
+                <span class="media-fact-value">
+                  <span v-for="company in getProductionCompanies" :key="company" class="block">{{ company }}</span>
+                </span>
+              </div>
             </div>
-            <div class="media-fact border-b-0">
-              <span>{{ t('media.info.productionCompanies') }}</span>
-              <span class="media-fact-value text-end">
-                <span v-for="company in getProductionCompanies" :key="company" class="block">{{ company }}</span>
-              </span>
+            <div
+              class="media-facts-sources"
+              data-testid="media-facts-sources"
+              role="group"
+              :aria-label="t('media.info.dataSource')"
+            >
+              <button
+                v-if="plexItemExists"
+                type="button"
+                class="media-fact-source logo-plex"
+                aria-label="Plex"
+                title="Plex"
+                @click="handlePlexSourceClick"
+              >
+                <span class="logo-plex-word" aria-hidden="true">ple<span class="logo-plex-x">x</span></span>
+              </button>
+              <a
+                v-if="mediaDetail.tmdb_id || sharedTmdbMapping"
+                class="media-fact-source logo-tmdb"
+                :href="getTheMovieDbLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="The Movie Database"
+                title="The Movie Database"
+              >
+                <svg viewBox="0 0 36 16" class="logo-tmdb-badge" aria-hidden="true" focusable="false">
+                  <defs>
+                    <linearGradient id="tmdbFooterGradient" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0" stop-color="#11B6DD" />
+                      <stop offset="1" stop-color="#86CCA6" />
+                    </linearGradient>
+                  </defs>
+                  <text x="0" y="8" fill="#86CCA6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                    TM
+                  </text>
+                  <rect x="17" y="1" width="18" height="6" rx="1" fill="#11B6DD" />
+                  <rect x="1" y="9" width="18" height="6" rx="1" fill="url(#tmdbFooterGradient)" />
+                  <text x="21" y="15" fill="#43C0C6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                    DB
+                  </text>
+                </svg>
+              </a>
+              <a
+                v-if="mediaDetail.imdb_id"
+                class="media-fact-source logo-badge logo-imdb"
+                :href="getImdbLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="IMDb"
+                title="IMDb"
+              >
+                IMDb
+              </a>
+              <a
+                class="media-fact-source logo-trakt"
+                :href="getTraktLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Trakt"
+                title="Trakt"
+              >
+                <svg viewBox="0 0 24 24" class="logo-trakt-mark" aria-hidden="true" focusable="false">
+                  <path
+                    fill="currentColor"
+                    d="m15.082 15.107-.73-.73 9.578-9.583a4.499 4.499 0 0 0-.115-.575L13.662 14.382l1.08 1.08-.73.73-1.81-1.81L23.422 3.144c-.075-.15-.155-.3-.25-.44L11.508 14.377l2.154 2.155-.73.73-7.193-7.199.73-.73 4.309 4.31L22.546 1.86A5.618 5.618 0 0 0 18.362 0H5.635A5.637 5.637 0 0 0 0 5.634V18.37A5.632 5.632 0 0 0 5.635 24h12.732C21.477 24 24 21.48 24 18.37V6.19l-8.913 8.918zm-4.314-2.155L6.814 8.988l.73-.73 3.954 3.96zm1.075-1.084-3.954-3.96.73-.73 3.959 3.96zm9.853 5.688a4.141 4.141 0 0 1-4.14 4.14H6.438a4.144 4.144 0 0 1-4.139-4.14V6.438A4.141 4.141 0 0 1 6.44 2.3h10.387v1.04H6.438c-1.71 0-3.099 1.39-3.099 3.1V17.55c0 1.71 1.39 3.105 3.1 3.105h11.117c1.71 0 3.1-1.395 3.1-3.105v-1.754h1.04v1.754z"
+                  />
+                </svg>
+              </a>
+              <a
+                class="media-fact-source logo-simkl"
+                :href="getSimklLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Simkl"
+                title="Simkl"
+              >
+                <span aria-hidden="true">S</span>
+              </a>
+              <a
+                class="media-fact-source logo-letterboxd"
+                :href="getLetterboxdLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Letterboxd"
+                title="Letterboxd"
+              >
+                <span class="logo-letterboxd-dots" aria-hidden="true"> <i /><i /><i /> </span>
+                <span>Letter</span>
+                <span class="logo-letterboxd-underline">boxd</span>
+              </a>
+              <a
+                class="media-fact-source logo-douban"
+                :href="getDoubanLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="豆瓣"
+                title="豆瓣"
+              >
+                <svg viewBox="0 0 24 24" class="logo-douban-mark" aria-hidden="true" focusable="false">
+                  <path
+                    fill="currentColor"
+                    d="M.51 3.06h22.98V.755H.51V3.06Zm20.976 2.537v9.608h-2.137l-1.669 5.76H24v2.28H0v-2.28h6.32l-1.67-5.76H2.515V5.597h18.972Zm-5.066 9.608H7.58l1.67 5.76h5.501l1.67-5.76ZM18.367 7.9H5.634v5.025h12.733V7.9Z"
+                  />
+                </svg>
+              </a>
             </div>
           </div>
         </div>
         <div v-else-if="mediaDetail.douban_id" class="media-overview-right">
-          <div class="media-facts">
-            <div v-if="mediaDetail.vote_average" class="media-ratings">
-              <VRating v-model="mediaDetail.vote_average" density="compact" length="10" class="ma-2" readonly />
-            </div>
-            <div v-if="mediaDetail.douban_id" class="media-fact">
-              <span>{{ t('media.info.doubanId') }}</span>
-              <span class="media-fact-value num">{{ mediaDetail.douban_id }}</span>
-            </div>
-            <div v-if="mediaDetail.original_title" class="media-fact">
-              <span>{{ t('media.info.originalTitle') }}</span>
-              <span class="media-fact-value">{{ mediaDetail.original_title }}</span>
-            </div>
-            <div v-if="mediaDetail.release_date" class="media-fact">
-              <span>{{ t('media.info.releaseDate') }}</span>
-              <span class="media-fact-value num">
-                {{ mediaDetail.release_date }}
-              </span>
-            </div>
-            <div v-if="mediaDetail.production_countries" class="media-fact border-b-0">
-              <span>{{ t('media.info.productionCountries') }}</span>
-              <span class="media-fact-value">
-                <span
-                  v-for="country in getProductionCountries"
-                  :key="country"
-                  class="flex items-center justify-end text-end"
-                >
-                  {{ country }}
+          <div class="media-facts media-facts-douban">
+            <div class="media-facts-body">
+              <div
+                v-if="doubanRatingText"
+                class="media-facts-rating"
+                role="group"
+                :aria-label="`豆瓣 ${doubanRatingText}`"
+              >
+                <span class="media-facts-rating-item">
+                  <span class="rating-badge-douban" aria-hidden="true">豆瓣</span>
+                  <span class="media-facts-score num">{{ doubanRatingText }}</span>
                 </span>
-              </span>
+              </div>
+              <div v-if="mediaDetail.douban_id" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.doubanId') }}</span>
+                <span class="media-fact-value">{{ mediaDetail.douban_id }}</span>
+              </div>
+              <div v-if="mediaDetail.original_title" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.originalTitle') }}</span>
+                <span class="media-fact-value">{{ mediaDetail.original_title }}</span>
+              </div>
+              <div v-if="mediaDetail.release_date" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.releaseDate') }}</span>
+                <span class="media-fact-value">
+                  {{ mediaDetail.release_date }}
+                </span>
+              </div>
+              <div v-if="getProductionCountries?.length" class="media-fact">
+                <span class="media-fact-key">{{ t('media.info.productionCountries') }}</span>
+                <span class="media-fact-value">
+                  <span
+                    v-for="country in getProductionCountries"
+                    :key="country"
+                    class="flex items-center justify-end text-end"
+                  >
+                    {{ country }}
+                  </span>
+                </span>
+              </div>
+            </div>
+            <div
+              class="media-facts-sources"
+              data-testid="media-facts-sources"
+              role="group"
+              :aria-label="t('media.info.dataSource')"
+            >
+              <button
+                v-if="plexItemExists"
+                type="button"
+                class="media-fact-source logo-plex"
+                aria-label="Plex"
+                title="Plex"
+                @click="handlePlexSourceClick"
+              >
+                <span class="logo-plex-word" aria-hidden="true">ple<span class="logo-plex-x">x</span></span>
+              </button>
+              <a
+                v-if="sharedTmdbMapping"
+                class="media-fact-source logo-tmdb"
+                :href="getTheMovieDbLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="The Movie Database"
+                title="The Movie Database"
+              >
+                <svg viewBox="0 0 36 16" class="logo-tmdb-badge" aria-hidden="true" focusable="false">
+                  <defs>
+                    <linearGradient id="tmdbDoubanFooterGradient" x1="0" y1="0" x2="1" y2="0">
+                      <stop offset="0" stop-color="#11B6DD" />
+                      <stop offset="1" stop-color="#86CCA6" />
+                    </linearGradient>
+                  </defs>
+                  <text x="0" y="8" fill="#86CCA6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                    TM
+                  </text>
+                  <rect x="17" y="1" width="18" height="6" rx="1" fill="#11B6DD" />
+                  <rect x="1" y="9" width="18" height="6" rx="1" fill="url(#tmdbDoubanFooterGradient)" />
+                  <text x="21" y="15" fill="#43C0C6" font-family="Arial, sans-serif" font-size="9" font-weight="800">
+                    DB
+                  </text>
+                </svg>
+              </a>
+              <a
+                class="media-fact-source logo-douban"
+                :href="getDoubanLink()"
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="豆瓣"
+                title="豆瓣"
+              >
+                <svg viewBox="0 0 24 24" class="logo-douban-mark" aria-hidden="true" focusable="false">
+                  <path
+                    fill="currentColor"
+                    d="M.51 3.06h22.98V.755H.51V3.06Zm20.976 2.537v9.608h-2.137l-1.669 5.76H24v2.28H0v-2.28h6.32l-1.67-5.76H2.515V5.597h18.972Zm-5.066 9.608H7.58l1.67 5.76h5.501l1.67-5.76ZM18.367 7.9H5.634v5.025h12.733V7.9Z"
+                  />
+                </svg>
+              </a>
             </div>
           </div>
         </div>
@@ -1818,19 +2285,19 @@ useNativePageHeader({
 }
 
 .vue-media-back {
-  --media-backdrop-edge-opacity: 1;
+  --media-backdrop-edge-opacity: 0.9;
 
   z-index: 0;
   pointer-events: none;
   background-image:
     linear-gradient(
       180deg,
-      rgba(var(--v-theme-background), 0) 50%,
+      rgba(var(--v-theme-background), 0) 32%,
       rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
     ),
     linear-gradient(
       0deg,
-      rgba(var(--v-theme-background), 0) 80%,
+      rgba(var(--v-theme-background), 0) 64%,
       rgba(var(--v-theme-background), var(--media-backdrop-edge-opacity)) 100%
     ),
     linear-gradient(
@@ -1848,25 +2315,6 @@ useNativePageHeader({
 
 .vue-media-back-image {
   background-image: none;
-}
-
-.media-detail-glass .vue-media-back-overlay {
-  display: none;
-}
-
-.media-detail-glass .vue-media-back-image {
-  mask-image:
-    linear-gradient(to bottom, transparent 0%, #000 16%, #000 58%, transparent 100%),
-    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  mask-composite: intersect;
-  -webkit-mask-image:
-    linear-gradient(to bottom, transparent 0%, #000 16%, #000 58%, transparent 100%),
-    linear-gradient(to right, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  -webkit-mask-composite: source-in;
-}
-
-.media-detail-glass .vue-media-back-image {
-  opacity: 0.88;
 }
 
 .media-page {
@@ -1962,6 +2410,14 @@ useNativePageHeader({
   }
 }
 
+/* 满铺大海报压暗后，用「分离」而不是「加亮」让顶部信息区成为唯一焦点；不改尺寸，零 reflow。 */
+.media-detail-glass .media-poster {
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    0 30px 60px -18px rgba(0, 0, 0, 0.72),
+    0 10px 22px -10px rgba(0, 0, 0, 0.5);
+}
+
 .media-status-badge {
   display: inline-flex;
   align-items: center;
@@ -2005,11 +2461,18 @@ useNativePageHeader({
   }
 }
 
+/* 满铺大海报压暗后，用「分离」而不是「加亮」让顶部信息区成为唯一焦点；不改尺寸，零 reflow。 */
+.media-detail-glass .media-title {
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.55),
+    0 8px 26px rgba(0, 0, 0, 0.42);
+}
+
 // 浅色玻璃下媒体标题与次操作按钮可能压在深色壁纸或剧照上，补充贴合字形柔光与亮托底确保对比度。
 :global(html[data-theme='glass'][data-glass-color-scheme='light'] .media-detail-glass .media-title) {
   text-shadow:
-    0 1px 10px rgba(255, 255, 255, 0.8),
-    0 0 22px rgba(255, 255, 255, 0.56);
+    0 1px 8px rgba(0, 0, 0, 0.3),
+    0 0 1px rgba(255, 255, 255, 0.4);
 }
 
 :global(
@@ -2368,19 +2831,23 @@ a.crew-name {
 }
 
 .media-overview-right {
+  --media-facts-width: 20rem;
+
   inline-size: 100%;
   margin-block-start: 2rem;
 }
 
 @media (width >= 1024px) {
   .media-overview-right {
-    inline-size: 20rem;
+    inline-size: var(--media-facts-width);
     margin-block-start: 0;
   }
 }
 
 .media-facts {
-  border: 1px solid var(--mp-border);
+  --media-facts-divider: var(--mp-border);
+
+  border: 1px solid var(--media-facts-divider);
   border-radius: var(--app-surface-radius);
   background-color: var(--mp-surface);
   font-size: var(--mp-text-body);
@@ -2389,7 +2856,9 @@ a.crew-name {
 }
 
 .media-detail-glass .media-facts {
-  border-color: var(--glass-border);
+  --media-facts-divider: var(--glass-border);
+
+  border-color: var(--media-facts-divider);
   -webkit-backdrop-filter: var(--glass-surface-backdrop-filter);
   backdrop-filter: var(--glass-surface-backdrop-filter);
   background-color: var(--glass-surface);
@@ -2401,7 +2870,7 @@ a.crew-name {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-block-end: 1px solid var(--mp-border);
+  border-block-end: 1px solid var(--media-facts-divider);
   font-weight: 500;
   padding-block: 0.5rem;
   padding-inline: 1rem;
@@ -2413,6 +2882,299 @@ a.crew-name {
   border-block-end: 1px solid var(--mp-border);
   padding-block: 0.5rem;
   padding-inline: 1rem;
+}
+
+// TMDB 信息卡片：key 左 value 右，评分条与来源页脚独立于事实行
+.media-facts-tmdb .media-facts-rating,
+.media-facts-douban .media-facts-rating {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1.375rem;
+  min-block-size: 3.375rem;
+  border-block-end: 1px solid var(--media-facts-divider);
+  padding-block: 0.5rem;
+  padding-inline: 1rem;
+}
+
+.rating-badge-douban {
+  color: #2e963d;
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.media-facts-rating-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.media-facts-score {
+  color: var(--mp-fg);
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.rating-badge-imdb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 2.25rem;
+  block-size: 1rem;
+  border-radius: 2px;
+  padding-inline: 0.25rem;
+  background: #f6c700;
+  color: #000;
+  font-family: 'Arial Narrow', Impact, sans-serif;
+  font-size: 0.6875rem;
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: -0.04em;
+}
+
+.rating-badge-imdb-sm {
+  min-inline-size: 1.875rem;
+  block-size: 0.875rem;
+  font-size: 0.625rem;
+}
+
+.media-facts-tmdb .media-fact,
+.media-facts-douban .media-fact {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  border-block-end: 1px solid var(--media-facts-divider);
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
+  padding-inline: 1.25rem;
+}
+
+.media-facts-body > .media-fact:last-child {
+  border-block-end: 0;
+}
+
+.media-fact-key {
+  flex: none;
+  color: var(--mp-fg);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.media-facts-tmdb .media-fact-value,
+.media-facts-douban .media-fact-value {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  color: var(--mp-muted-fg);
+  font-weight: 400;
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.date-stack,
+.country-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.25rem;
+}
+
+.date-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  white-space: nowrap;
+}
+
+.date-line .v-icon {
+  opacity: 0.9;
+}
+
+.country-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.country-flag {
+  flex: none;
+  inline-size: 1.25rem;
+  block-size: 0.875rem;
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.country-flag-iso {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--mp-muted);
+  font-size: 0.6875rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.flag-us {
+  position: relative;
+  overflow: hidden;
+  background: repeating-linear-gradient(to bottom, #b22234 0 1px, #fff 1px 3px);
+}
+
+.flag-us::before {
+  position: absolute;
+  inset-block-start: 0;
+  inset-block-end: 0;
+  inset-inline-start: 0;
+  inline-size: 40%;
+  block-size: 55%;
+  background: #3c3b6e;
+  content: '';
+}
+
+.media-facts-sources {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem 1.125rem;
+  min-block-size: 3.5rem;
+  border-block-start: 1px solid var(--media-facts-divider);
+  padding-block: 0.875rem;
+  padding-inline: 1rem;
+}
+
+/* 底部图标均为该媒体的外部链接（Plex 为站内跳转按钮），统一交互与焦点样式 */
+.media-fact-source {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-family: inherit;
+  text-decoration: none;
+  cursor: pointer;
+  opacity: 0.9;
+  transition: opacity 0.15s ease;
+}
+
+.media-fact-source:hover {
+  opacity: 1;
+}
+
+.media-fact-source:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--mp-fg);
+  outline-offset: 2px;
+}
+
+/* 与顶部评分条同一款 TMDB 徽标，按底栏尺寸等比缩放 */
+.logo-tmdb-badge {
+  inline-size: 2rem;
+  block-size: 0.875rem;
+}
+
+/* 通用小徽标：IMDb 等文字型来源 */
+.logo-badge {
+  min-inline-size: 1.75rem;
+  block-size: 0.9375rem;
+  border-radius: 2px;
+  padding-inline: 0.25rem;
+  font-size: 0.5rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.logo-imdb {
+  background: #f6c700;
+  color: #000;
+  font-family: 'Arial Narrow', Impact, sans-serif;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+}
+
+/* 豆瓣官方标识，品牌绿 */
+.logo-douban {
+  color: #2e963d;
+}
+
+.logo-douban-mark {
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+}
+
+/* Plex 文字标识，保留品牌橙色的 x */
+.logo-plex-word {
+  color: var(--mp-fg);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+.logo-plex-x {
+  color: #e5a00d;
+}
+
+/* Trakt 官方标识，品牌紫（trakt.tv/branding 现行品牌色） */
+.logo-trakt {
+  color: #6438d0;
+}
+
+.logo-trakt-mark {
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+}
+
+.logo-simkl {
+  inline-size: 1.25rem;
+  block-size: 1.25rem;
+  border-radius: 5px;
+  background: #888b93;
+  color: #263041;
+  font-size: 0.875rem;
+  font-weight: 900;
+  line-height: 1;
+}
+
+.logo-letterboxd {
+  flex-direction: column;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: 3px;
+  padding-block-start: 0.125rem;
+  background: #19202c;
+  color: #fff;
+  font-size: 0.4375rem;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.logo-letterboxd-dots {
+  display: flex;
+  gap: 2px;
+  margin-block-end: 1px;
+}
+
+.logo-letterboxd-dots i {
+  inline-size: 4px;
+  block-size: 4px;
+  border-radius: 50%;
+  background: #de4c1a;
+}
+
+.logo-letterboxd-dots i:nth-child(2) {
+  background: #00e054;
+}
+
+.logo-letterboxd-dots i:nth-child(3) {
+  background: #40bcf4;
+}
+
+.logo-letterboxd-underline {
+  text-decoration: underline;
 }
 
 .media-overview h2 {

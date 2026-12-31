@@ -1,4 +1,5 @@
 import { formatDateDifference } from '@/@core/utils/formatters'
+import { qualityOptions } from '@/api/constants'
 import type { Subscribe } from '@/api/types'
 import SubscribeCard from '@/components/cards/SubscribeCard.vue'
 import zhCN from '@/locales/zh-CN'
@@ -6,9 +7,12 @@ import zhTW from '@/locales/zh-TW'
 import { fireEvent, screen, waitFor } from '@testing-library/vue'
 import { createSubscribe } from '@tests/support/factories/subscribe'
 import {
+  createSubscribeHandler,
   deleteSubscribeByIdHandler,
+  deleteSubscribeHistoryHandler,
   resetSubscribeByIdHandler,
   searchSubscribeByIdHandler,
+  subscribeApiUrls,
   updateSubscribeStatusHandler,
 } from '@tests/support/msw/handlers/subscribe'
 import { server } from '@tests/support/msw/server'
@@ -80,7 +84,14 @@ function observeElementsImmediately() {
 
 async function renderCard(
   mediaOverrides: Partial<Subscribe> = {},
-  props: Partial<{ batchMode: boolean; selected: boolean; sortable: boolean; source: SubscribeSource | null }> = {},
+  props: Partial<{
+    batchMode: boolean
+    isHistory: boolean
+    selected: boolean
+    sortable: boolean
+    source: SubscribeSource | null
+    showSubscriber: boolean
+  }> = {},
   globalImageCache = false,
 ) {
   const media = createSubscribe({
@@ -811,6 +822,75 @@ describe('SubscribeCard display and progress', () => {
   })
 })
 
+describe('SubscribeCard subscriber metadata', () => {
+  beforeEach(() => {
+    mocks.openSharedDialog.mockReturnValue({ close: vi.fn(), id: 1, updateProps: vi.fn() })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+  })
+
+  it.each([
+    [1024, '.subscribe-card-subscriber'],
+    [390, '.subscribe-card-subscriber-mobile'],
+  ])('shows the subscriber line to administrators at %ipx and hides it from regular users', async (width, selector) => {
+    setViewport(width)
+    observeElementsImmediately()
+    const { container, media, rerender } = await renderCard({ username: '管理员甲' }, { showSubscriber: true })
+
+    const line = await waitFor(() => {
+      const element = container.querySelector(selector)
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    expect(line).toHaveTextContent('管理员甲')
+
+    await rerender({ media, showSubscriber: false })
+    expect(container.querySelector(selector)).toBeNull()
+  })
+
+  it.each([
+    [1024, '.subscribe-card-configuration'],
+    [390, '.subscribe-card-configuration-mobile'],
+  ])('shows the mapped configuration only to administrators at %ipx', async (width, selector) => {
+    setViewport(width)
+    observeElementsImmediately()
+    const quality = qualityOptions.value[1]
+    expect(quality.title).not.toBe(quality.value)
+    const { container, media, rerender } = await renderCard(
+      { username: '管理员甲', quality: quality.value, filter: ' 中文字幕 ' },
+      { showSubscriber: true },
+    )
+
+    const line = await waitFor(() => {
+      const element = container.querySelector(selector)
+      expect(element).not.toBeNull()
+      return element as HTMLElement
+    })
+    expect(line).toHaveTextContent(quality.title)
+    expect(line).toHaveTextContent('中文字幕')
+    expect(line).not.toHaveTextContent(quality.value)
+
+    await rerender({ media, showSubscriber: false })
+    expect(container.querySelector(selector)).toBeNull()
+  })
+
+  it('shows the resolved nickname and forwards both admin flags to the edit dialog', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const source: SubscribeSource = {
+      kind: 'user',
+      name: 'alice',
+      label: '爱丽丝',
+      initial: '爱',
+      color: 'hsl(10 52% 48%)',
+    }
+    const { container } = await renderCard({ username: 'alice' }, { showSubscriber: true, source })
+
+    expect(container.querySelector('.subscribe-card-subscriber')).toHaveTextContent('爱丽丝')
+    await fireEvent.click(container.querySelector('.subscribe-card') as HTMLElement)
+    expect(getDialogCall().props).toMatchObject({ showSubscriber: true, subscriberSource: source })
+  })
+})
+
 describe('SubscribeCard interaction boundaries', () => {
   beforeEach(() => {
     setViewport(1024)
@@ -1066,6 +1146,152 @@ describe('SubscribeCard item operations', () => {
       else expect(mocks.toastError).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('SubscribeCard completed history mode', () => {
+  const historyMedia = {
+    date: '2026-08-01 12:00:00',
+    last_update: undefined,
+    state: 'N',
+    total_episode: 0,
+    type: '电视剧',
+  }
+
+  it('shows the completion badge and resubscribe/delete/activity actions', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container } = await renderCard(historyMedia, { isHistory: true })
+
+    expect(container.querySelector('.history-complete-badge')).toBeInTheDocument()
+    expect(container.querySelector('.best-version-badge')).not.toBeInTheDocument()
+    expect(screen.queryByText('订阅中')).not.toBeInTheDocument()
+    const menu = readNativeCardMenu(container.querySelector('.subscribe-card')!)!
+    expect(menu.items.map(item => item.title)).toEqual(['订阅活动', '重新订阅', '删除记录'])
+    expect(menu.items.find(item => item.title === '订阅活动')?.icon).toBe('mdi-text-box-search-outline')
+  })
+
+  it('shows the requester and configuration on history cards for administrators', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const quality = qualityOptions.value[1]
+    const { container } = await renderCard(
+      { ...historyMedia, username: '历史请求者', quality: quality.value },
+      { isHistory: true, showSubscriber: true },
+    )
+
+    expect(container.querySelector('.subscribe-card-subscriber')).toHaveTextContent('历史请求者')
+    expect(container.querySelector('.subscribe-card-configuration')).toHaveTextContent(quality.title)
+  })
+
+  it('opens history activity with the history flag and never uses the active-subscription path', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container, media } = await renderCard(historyMedia, { isHistory: true })
+
+    await chooseMenuItem(container, '订阅活动')
+
+    expect(mocks.openSharedDialog).toHaveBeenCalledOnce()
+    const dialog = getDialogCall()
+    expect(dialog.props).toEqual({ subscription: media, history: true })
+    expect(dialog.options).toEqual({ closeOn: ['close'] })
+    expect(
+      mocks.openSharedDialog.mock.calls.every(([, props]) => (props as Record<string, unknown>).history === true),
+    ).toBe(true)
+  })
+
+  it('opens history activity when a history card is clicked directly', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container, media } = await renderCard(historyMedia, { isHistory: true })
+
+    await fireEvent.click(container.querySelector('.subscribe-card') as HTMLElement)
+
+    expect(mocks.openSharedDialog).toHaveBeenCalledOnce()
+    const dialog = getDialogCall()
+    expect(dialog.props).toEqual({ subscription: media, history: true })
+    expect(dialog.options).toEqual({ closeOn: ['close'] })
+  })
+
+  it('keeps batch selection priority over the history activity click path', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container, emitted } = await renderCard(historyMedia, { isHistory: true, batchMode: true })
+
+    await fireEvent.click(container.querySelector('.subscribe-card') as HTMLElement)
+
+    expect(emitted('select')).toHaveLength(1)
+    expect(mocks.openSharedDialog).not.toHaveBeenCalled()
+  })
+
+  it('deletes through the history endpoint without touching the active subscription', async () => {
+    const requested = vi.fn()
+    const { container, emitted, media } = await renderCard(historyMedia, { isHistory: true })
+    server.use(deleteSubscribeHistoryHandler(media.id, { success: true }, 200, requested))
+
+    await chooseMenuItem(container, '删除记录')
+
+    await waitFor(() => expect(requested).toHaveBeenCalledOnce())
+    expect(requested.mock.calls[0][0].href).toBe(subscribeApiUrls.historyById(media.id))
+    expect(emitted('save') ?? []).toHaveLength(1)
+  })
+
+  it('reposts only writable settings to recreate the subscription', async () => {
+    const created = vi.fn()
+    const { container, emitted, media } = await renderCard(historyMedia, { isHistory: true })
+    server.use(createSubscribeHandler({ data: { id: 99 }, success: true }, 200, created))
+
+    await chooseMenuItem(container, '重新订阅')
+
+    await waitFor(() => expect(created).toHaveBeenCalledOnce())
+    const payload = created.mock.calls[0][0]
+    expect(payload).toMatchObject({ name: media.name, year: media.year, type: media.type })
+    expect(payload).not.toHaveProperty('id')
+    expect(payload).not.toHaveProperty('date')
+    expect(emitted('save') ?? []).toHaveLength(1)
+  })
+
+  it('strips the local history marker and historical fields from the resubscribe payload', async () => {
+    const created = vi.fn()
+    const { container, media } = await renderCard(
+      {
+        ...historyMedia,
+        _fromHistory: true,
+        execution_status: {
+          can_cancel: false,
+          phase: 'done',
+          state: 'completed',
+          task_id: 'old-task',
+          updated_at: '2026-08-01 12:00:00',
+        },
+        quality: '1080p',
+        resolution: '1080p',
+      } as unknown as Partial<Subscribe>,
+      { isHistory: true },
+    )
+    server.use(createSubscribeHandler({ data: { id: 100 }, success: true }, 200, created))
+
+    await chooseMenuItem(container, '重新订阅')
+
+    await waitFor(() => expect(created).toHaveBeenCalledOnce())
+    const payload = created.mock.calls[0][0]
+    expect(payload).toMatchObject({ name: media.name, quality: '1080p', resolution: '1080p' })
+    expect(payload).not.toHaveProperty('_fromHistory')
+    expect(payload).not.toHaveProperty('id')
+    expect(payload).not.toHaveProperty('date')
+    expect(payload).not.toHaveProperty('last_update')
+    expect(payload).not.toHaveProperty('state')
+    expect(payload).not.toHaveProperty('execution_status')
+  })
+
+  it('ignores a residual page_open on a history record', async () => {
+    const { media } = await renderCard(
+      { ...historyMedia, _fromHistory: true, page_open: true } as unknown as Partial<Subscribe>,
+      { isHistory: true },
+    )
+
+    expect(mocks.openSharedDialog).not.toHaveBeenCalled()
+    expect(media.page_open).toBe(true)
+  })
 })
 
 describe('SubscribeCard compact execution vocabulary', () => {

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
+import TieredEditionPanel from '@/components/filter/TieredEditionPanel.vue'
+import { isEditionTiered, mergeEditionOptions } from '@/composables/useEditionGroups'
 
 const { t } = useI18n()
 
@@ -34,6 +36,9 @@ const visible = computed({
 
 const filterValues = computed(() => props.filterForm[props.filterKey] ?? [])
 const options = computed(() => props.filterOptions[props.filterKey] ?? [])
+
+/** 只有版本维度且选项较多时启用分组清单。 */
+const isTieredEdition = computed(() => isEditionTiered(options.value, props.filterKey))
 
 /** 为移动端单项筛选显示对应分类图标。 */
 function getFilterIcon(key: string) {
@@ -73,29 +78,46 @@ function updateFilter(values: string[]) {
       <VCardTitle class="py-3 d-flex align-center" data-native-dialog-header>
         <VIcon :icon="getFilterIcon(props.filterKey)" class="me-2"></VIcon>
         <span data-native-dialog-title>{{ props.filterTitle }}</span>
+        <template v-if="isTieredEdition">
+          <span class="edition-scope">全网</span>
+          <span class="edition-counter" aria-live="polite">
+            已选 <b>{{ filterValues.length }}</b> / 共 {{ mergeEditionOptions(options, filterValues).length }}
+          </span>
+        </template>
         <VSpacer />
         <VBtn
           v-if="filterValues.length > 0"
           variant="text"
           size="small"
           color="error"
-          @click="emit('clearFilter', props.filterKey)"
+          @click.stop="emit('clearFilter', props.filterKey)"
         >
           {{ t('torrent.clear') }}
         </VBtn>
-        <VBtn class="me-10" variant="text" size="small" color="primary" @click="emit('selectAll', props.filterKey)">
+        <VBtn
+          v-if="!isTieredEdition"
+          class="me-10"
+          variant="text"
+          size="small"
+          color="primary"
+          @click.stop="emit('selectAll', props.filterKey)"
+        >
           {{ t('torrent.selectAll') }}
         </VBtn>
       </VCardTitle>
       <VDivider />
-      <VCardText>
-        <VChipGroup
-          :model-value="filterValues"
-          column
-          multiple
-          class="filter-options"
-          @update:model-value="updateFilter"
-        >
+      <VCardText :class="{ 'filter-menu-tiered': isTieredEdition }">
+        <TieredEditionPanel
+          v-if="isTieredEdition"
+          :options="options"
+          :selected="filterValues"
+          density="comfortable"
+          :show-head="false"
+          @update:selected="updateFilter"
+          @clear="emit('clearFilter', props.filterKey)"
+        />
+
+        <VChipGroup v-else :model-value="filterValues" column multiple class="filter-options" @update:model-value="updateFilter">
           <VChip
             v-for="option in options"
             :key="option"
@@ -112,7 +134,7 @@ function updateFilter(values: string[]) {
       <VCardActions class="app-dialog-actions">
         <VSpacer />
         <VBtn color="primary" variant="flat" prepend-icon="mdi-check" class="px-5" @click="visible = false">
-          {{ t('torrent.confirm') }}
+          {{ t('torrent.confirm') }}<template v-if="isTieredEdition">（{{ filterValues.length }}）</template>
         </VBtn>
       </VCardActions>
     </VCard>
@@ -144,4 +166,33 @@ function updateFilter(values: string[]) {
   color: rgb(var(--v-theme-on-primary)) !important;
   font-weight: 600;
 }
+
+/* ===== 移动端版本分组清单：与 PC 共用原串 chip + 保守分组 ===== */
+.filter-menu-tiered {
+  padding: 0;
+  overflow: hidden;
+}
+
+.edition-scope {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(var(--v-theme-on-surface), 0.05);
+  color: rgba(var(--v-theme-on-surface), 0.4);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.edition-counter {
+  color: rgba(var(--v-theme-on-surface), 0.52);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.edition-counter b {
+  color: rgb(var(--v-theme-primary));
+  font-weight: 600;
+}
+
 </style>

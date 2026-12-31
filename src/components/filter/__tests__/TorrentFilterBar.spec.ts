@@ -1,7 +1,8 @@
 import TorrentFilterBar from '@/components/filter/TorrentFilterBar.vue'
 import { fireEvent, screen } from '@testing-library/vue'
 import { renderWithProviders } from '@tests/support/render'
-import { defineComponent } from 'vue'
+import { groupEditionOptions } from '@/utils/editionGroup'
+import { defineComponent, h } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
@@ -43,6 +44,24 @@ const ChipStub = defineComponent({
   emits: ['click:close'],
   template:
     '<span><slot /><button v-if="closable" type="button" aria-label="移除筛选" @click="$emit(\'click:close\')" /></span>',
+})
+
+/** 分组 chip 使用原生 button 语义，替身负责把点击与 data-* 原样透传。 */
+const TieredChipStub = defineComponent({
+  inheritAttrs: false,
+  emits: ['click'],
+  setup(_props, { attrs, emit, slots }) {
+    return () =>
+      h(
+        'button',
+        {
+          type: 'button',
+          ...attrs,
+          onClick: (event: MouseEvent) => emit('click', event),
+        },
+        slots.default?.(),
+      )
+  },
 })
 
 const componentStubs = {
@@ -249,5 +268,135 @@ describe('TorrentFilterBar', () => {
 
     expect(mocks.openSharedDialog).toHaveBeenCalledTimes(4)
     result.unmount()
+  })
+})
+
+describe('TorrentFilterBar tiered edition panel', () => {
+  const editionOptions = [
+    '全网',
+    'BluRay HDR',
+    'UHD BluRay HDR',
+    'UHD BluRay',
+    'BluRay',
+    'UHD BluRay REMUX',
+    'WEB-DL DoVi',
+    'WEB-DL HDR',
+    'WEB-DL',
+    'BluRay REMUX',
+    'HDR10 DoVi',
+    'UHD BluRay REMUX DV',
+    'WEB-DL HDR10+',
+    'WEB',
+  ]
+  const stubs = { ...componentStubs, VChip: TieredChipStub }
+
+  function propsFor(overrides: Record<string, unknown> = {}) {
+    return {
+      ...defaultProps,
+      filterForm: {
+        ...defaultProps.filterForm,
+        edition: ['UHD BluRay REMUX'],
+        releaseGroup: [],
+      },
+      filterOptions: {
+        ...defaultProps.filterOptions,
+        edition: editionOptions,
+        releaseGroup: Array.from({ length: 13 }, (_, index) => `Group ${index}`),
+      },
+      filterTitles: { ...defaultProps.filterTitles, releaseGroup: '制作组' },
+      ...overrides,
+    }
+  }
+
+  it('shows original edition strings in five ordered groups with exact selection counts', async () => {
+    const result = await renderWithProviders(TorrentFilterBar, { props: propsFor(), global: { stubs } })
+
+    expect(result.container.querySelectorAll('.edition-panel')).toHaveLength(1)
+    // 常用栏已删除（用户裁决）：面板内不允许再出现 quick 行
+    expect(result.container.querySelectorAll('.edition-quick')).toHaveLength(0)
+    expect(
+      Array.from(result.container.querySelectorAll<HTMLElement>('[data-testid="edition-group-head"]')).map(
+        head => head.querySelector('.edition-group-name')?.textContent?.trim(),
+      ),
+    ).toEqual(['UHD蓝光', '蓝光', 'WEB-DL', 'WEB', '其他·未识别'])
+    expect(result.container.textContent).toMatch(/已选\s*1\s*\/\s*共\s*14/)
+
+    const chips = Array.from(result.container.querySelectorAll<HTMLElement>('[data-testid="edition-chip"]'))
+    expect(new Set(chips.map(chip => chip.dataset.value)).size).toBeGreaterThan(12)
+    expect(chips.some(chip => chip.dataset.value === 'UHD BluRay REMUX DV')).toBe(true)
+    expect(chips.find(chip => chip.dataset.value === 'UHD BluRay REMUX')).toHaveAttribute('aria-checked', 'true')
+    expect(
+      result.container.querySelector<HTMLElement>('[data-testid="edition-group-head"] .edition-group-badge')?.textContent?.trim(),
+    ).toBe('1')
+
+    result.unmount()
+  })
+
+  it('toggles one original string at a time and lets groups expand and collapse freely', async () => {
+    const { container, emitted } = await renderWithProviders(TorrentFilterBar, {
+      props: propsFor({
+        filterForm: { ...defaultProps.filterForm, edition: [], releaseGroup: [] },
+      }),
+      global: { stubs },
+    })
+
+    const bdHead = container.querySelector<HTMLElement>('[data-testid="edition-group-head"][data-group="bd"]')
+    const webdlHead = container.querySelector<HTMLElement>('[data-testid="edition-group-head"][data-group="webdl"]')
+    expect(bdHead).toHaveAttribute('aria-expanded', 'false')
+    await fireEvent.click(bdHead as HTMLElement)
+    expect(bdHead).toHaveAttribute('aria-expanded', 'true')
+    await fireEvent.click(webdlHead as HTMLElement)
+    // 自由多开：打开新组不收起已展开的组
+    expect(bdHead).toHaveAttribute('aria-expanded', 'true')
+    expect(webdlHead).toHaveAttribute('aria-expanded', 'true')
+    // 再次点击已展开的组头可直接收起
+    await fireEvent.click(bdHead as HTMLElement)
+    expect(bdHead).toHaveAttribute('aria-expanded', 'false')
+    expect(webdlHead).toHaveAttribute('aria-expanded', 'true')
+
+    const chip = container.querySelector<HTMLElement>('[data-testid="edition-chip"][data-value="WEB-DL HDR"]')
+    expect(chip).not.toBeNull()
+    await fireEvent.click(chip as HTMLElement)
+    expect(emitted()['update:filterForm']).toEqual([['edition', ['WEB-DL HDR']]])
+  })
+
+  it('selects and clears an entire group via the group checkbox', async () => {
+    const { container, emitted } = await renderWithProviders(TorrentFilterBar, {
+      props: propsFor({
+        filterForm: { ...defaultProps.filterForm, edition: [], releaseGroup: [] },
+      }),
+      global: { stubs },
+    })
+
+    const bdItems = groupEditionOptions(editionOptions).find(group => group.id === 'bd')?.items ?? []
+    expect(bdItems.length).toBeGreaterThan(0)
+
+    const bdCheck = container.querySelector<HTMLElement>('[data-testid="edition-group-check"][aria-label="全选 蓝光"]')
+    expect(bdCheck).not.toBeNull()
+    await fireEvent.click(bdCheck as HTMLElement)
+    expect(emitted()['update:filterForm']).toEqual([['edition', bdItems]])
+
+    // 再次点击取消全选 → 该组值全部移除
+    await fireEvent.click(bdCheck as HTMLElement)
+    expect(emitted()['update:filterForm']).toEqual([['edition', bdItems], ['edition', []]])
+  })
+
+  it('hides the panel-level select-all button for tiered edition', async () => {
+    const { container } = await renderWithProviders(TorrentFilterBar, { props: propsFor(), global: { stubs } })
+
+    // 分组面板头部不应再有「全选」（全选所有选项等价于不过滤，无意义）
+    const head = container.querySelector('.edition-head') as HTMLElement
+    expect(head).not.toBeNull()
+    expect(head.textContent).not.toContain('全选')
+    // 其他维度（平铺模式）仍保留全选
+    expect(screen.getAllByRole('button', { name: '全选' }).length).toBeGreaterThan(0)
+  })
+
+  it('keeps other dimensions flat even when they have more than twelve options', async () => {
+    const { container } = await renderWithProviders(TorrentFilterBar, { props: propsFor(), global: { stubs } })
+
+    expect(container.querySelectorAll('.edition-panel')).toHaveLength(1)
+    expect(container.querySelectorAll('.filter-options')).toHaveLength(6)
+    expect(screen.getAllByTestId('filter-value-control')).toHaveLength(6)
   })
 })

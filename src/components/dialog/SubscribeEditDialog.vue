@@ -26,7 +26,9 @@ import {
 } from '@/utils/downloadDirectory'
 import type { DownloadDirectoryOption } from '@/utils/downloadDirectory'
 import { buildUserPermissionContext, hasPermission } from '@/utils/permission'
-import { formatSeason } from '@/@core/utils/formatters'
+import { formatDateDifference, formatSeason } from '@/@core/utils/formatters'
+import { resolveSubscriberLabel, type SubscribeSource } from '@/utils/subscribeSource'
+import { useSubscribeConfiguration } from '@/composables/useSubscribeConfiguration'
 
 // 从变更请求异常中提取可展示消息，并为非标准错误提供稳定兜底。
 function getRequestErrorMessage(error: unknown, fallback: string) {
@@ -56,6 +58,16 @@ const props = defineProps({
   subid: Number,
   default: Boolean,
   type: String,
+  // 管理员可见：展示订阅者、订阅时间与配置方案等元数据
+  showSubscriber: {
+    type: Boolean,
+    default: false,
+  },
+  // 订阅卡片传入的来源（含账号昵称）；其他入口没有来源数据时展示 username
+  subscriberSource: {
+    type: Object as PropType<SubscribeSource | null>,
+    default: null,
+  },
 })
 
 // 定义触发的自定义事件
@@ -93,6 +105,14 @@ const subscribeForm = ref<Subscribe>({
   show_edit_dialog: false,
   episode_group: '',
 })
+
+// 管理员可见的订阅元数据；配置方案与订阅卡片共用同一套映射规则。
+const configurationText = useSubscribeConfiguration(() => subscribeForm.value)
+const subscriberInfo = computed(() => ({
+  subscriber: resolveSubscriberLabel(subscribeForm.value.username, props.subscriberSource),
+  subscribedAt: subscribeForm.value.date ? formatDateDifference(subscribeForm.value.date) : '',
+  configuration: configurationText.value,
+}))
 
 // 切换为系统周期时显式提交 null，确保覆盖已保存的独立周期。
 const customSearchInterval = computed({
@@ -387,6 +407,30 @@ onMounted(async () => {
         </VCardSubtitle>
       </VCardItem>
       <VDivider />
+      <VCardText v-if="props.showSubscriber" class="d-flex flex-column ga-2 py-3 px-4 text-body-2">
+        <div class="d-flex align-center">
+          <span class="d-inline-flex align-center flex-shrink-0 me-3 text-medium-emphasis" style="min-width: 5rem">
+            <VIcon icon="mdi-account" size="14" class="me-1" />
+            {{ t('dialog.subscribeEdit.subscriber') }}
+          </span>
+          <span class="font-weight-medium">{{ subscriberInfo.subscriber || '-' }}</span>
+        </div>
+        <div class="d-flex align-center">
+          <span class="d-inline-flex align-center flex-shrink-0 me-3 text-medium-emphasis" style="min-width: 5rem">
+            <VIcon icon="mdi-calendar-clock" size="14" class="me-1" />
+            {{ t('dialog.subscribeEdit.subscribedAt') }}
+          </span>
+          <span class="font-weight-medium">{{ subscriberInfo.subscribedAt || '-' }}</span>
+        </div>
+        <div class="d-flex align-center">
+          <span class="d-inline-flex align-center flex-shrink-0 me-3 text-medium-emphasis" style="min-width: 5rem">
+            <VIcon icon="mdi-tune" size="14" class="me-1" />
+            {{ t('dialog.subscribeEdit.configuration') }}
+          </span>
+          <span class="font-weight-medium">{{ subscriberInfo.configuration }}</span>
+        </div>
+      </VCardText>
+      <VDivider v-if="props.showSubscriber" />
       <VCardText>
         <VForm @submit.prevent="() => {}">
           <VTabs v-model="activeTab" show-arrows>

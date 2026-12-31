@@ -11,7 +11,7 @@ import { useI18n } from 'vue-i18n'
 import { usePWA } from '@/composables/usePWA'
 import { openSharedDialog } from '@/composables/useSharedDialog'
 import { usePluginRuntimeStore, useUserStore } from '@/stores'
-import { buildUserPermissionContext, hasPermission } from '@/utils/permission'
+import { buildUserPermissionContext, hasFeaturePermission, hasPermission, PERMISSION_FEATURE } from '@/utils/permission'
 import { globalLoadingStateManager } from '@/utils/loadingStateManager'
 import { useDisplay, useTheme } from 'vuetify'
 import { onBeforeRouteLeave } from 'vue-router'
@@ -36,8 +36,31 @@ const vuetifyTheme = useTheme()
 const userStore = useUserStore()
 const pluginRuntimeStore = usePluginRuntimeStore()
 const userPermissionContext = computed(() => buildUserPermissionContext(userStore.superUser, userStore.permissions))
-const canAdmin = computed(() => hasPermission(userPermissionContext.value, 'admin'))
 const canDiscovery = computed(() => hasPermission(userPermissionContext.value, 'discovery'))
+const canCustomizeDashboard = computed(() =>
+  hasFeaturePermission(userPermissionContext.value, PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE, 'dashboard'),
+)
+// 快捷操作内的全部工具都要求管理员权限，普通用户不显示空卡片和对应设置项。
+const canUseQuickActions = computed(() => userStore.superUser)
+
+/** 仪表盘卡片与功能级权限的对应关系；未列出的插件卡片只受 dashboard 分类约束。 */
+const DASHBOARD_CARD_FEATURES: Record<string, string> = {
+  mediaStatistic: PERMISSION_FEATURE.DASHBOARD_MEDIA,
+  mediaRecommend: PERMISSION_FEATURE.DASHBOARD_MEDIA,
+  library: PERMISSION_FEATURE.DASHBOARD_MEDIA,
+  playing: PERMISSION_FEATURE.DASHBOARD_MEDIA,
+  latest: PERMISSION_FEATURE.DASHBOARD_MEDIA,
+  storage: PERMISSION_FEATURE.DASHBOARD_RUNTIME,
+  speed: PERMISSION_FEATURE.DASHBOARD_RUNTIME,
+  cpu: PERMISSION_FEATURE.DASHBOARD_RUNTIME,
+  memory: PERMISSION_FEATURE.DASHBOARD_RUNTIME,
+  network: PERMISSION_FEATURE.DASHBOARD_RUNTIME,
+  weeklyOverview: PERMISSION_FEATURE.DASHBOARD_RECENT_IMPORTS,
+  recentImports: PERMISSION_FEATURE.DASHBOARD_RECENT_IMPORTS,
+  scheduler: PERMISSION_FEATURE.DASHBOARD_SCHEDULER,
+  quickActions: PERMISSION_FEATURE.DASHBOARD_SYSTEM,
+  systemInfo: PERMISSION_FEATURE.DASHBOARD_SYSTEM,
+}
 
 // 2026 年度报告仪表盘顶部轻横幅：仅超管在活动窗口内且未手动关闭时展示。
 const annualReportBannerDismissed = ref(isAnnualReportBannerDismissed())
@@ -356,14 +379,23 @@ const pluginDashboardRefreshStatus = ref<{ [key: string]: boolean }>({})
 let latestPluginDashboardMetaRequestId = 0
 let acceptedPluginDashboardMetaGeneration = 0
 
+/** 判断当前用户是否有权使用某张仪表盘卡片；网格渲染与设置弹窗共用同一口径，避免只改一处造成漂移。 */
+function canUseDashboardItem(item: DashboardItem): boolean {
+  const requiredFeature = DASHBOARD_CARD_FEATURES[item.id]
+  const hasCardFeature =
+    !requiredFeature || hasFeaturePermission(userPermissionContext.value, requiredFeature, 'dashboard')
+  return (
+    (item.id !== 'mediaRecommend' || canDiscovery.value) &&
+    (item.id !== 'quickActions' || canUseQuickActions.value) &&
+    hasCardFeature
+  )
+}
+
 // 当前启用且可渲染的仪表板 Grid 项。
 const dashboardGridItems = computed<DashboardGridItem[]>(() =>
   dashboardConfigs.value
     .filter(
-      item =>
-        enableConfig.value[buildPluginDashboardId(item.id, item.key)] &&
-        item.cols &&
-        (item.id !== 'mediaRecommend' || canDiscovery.value),
+      item => enableConfig.value[buildPluginDashboardId(item.id, item.key)] && item.cols && canUseDashboardItem(item),
     )
     .map(item => {
       const id = buildPluginDashboardId(item.id, item.key)
@@ -375,6 +407,9 @@ const dashboardGridItems = computed<DashboardGridItem[]>(() =>
       }
     }),
 )
+
+// 设置弹窗只展示当前用户实际可用的仪表盘组件。
+const dashboardSettingsItems = computed(() => dashboardConfigs.value.filter(item => canUseDashboardItem(item)))
 
 // 标记仪表板首屏仍在准备中，让 App 在页面实际可见前继续保留启动层。
 function beginDashboardLaunchGate() {
@@ -1034,7 +1069,7 @@ function openDashboardSettings() {
     {
       enabled: enableConfig.value,
       hint: t('dashboard.chooseContent'),
-      items: dashboardConfigs.value,
+      items: dashboardSettingsItems.value,
       labelGetter: (item: DashboardItem) => item.attrs?.title ?? item.name,
       title: t('dashboard.settings'),
       valueGetter: (item: DashboardItem) => buildPluginDashboardId(item.id, item.key),
@@ -1056,7 +1091,7 @@ function openDashboardSettings() {
 function updateDashboardSettingsDialog() {
   settingsDialogController?.updateProps({
     enabled: enableConfig.value,
-    items: dashboardConfigs.value,
+    items: dashboardSettingsItems.value,
   })
 }
 
@@ -1112,7 +1147,8 @@ const dashboardDynamicButtonMenuItems = computed<DynamicButtonMenuItem[] | undef
       title: isLayoutEditing.value ? t('dashboard.exitEditMode') : t('dashboard.editLayout'),
       icon: isLayoutEditing.value ? 'mdi-check' : 'mdi-view-dashboard-edit',
       color: 'primary',
-      permission: 'admin',
+      permission: 'dashboard',
+      feature: PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE,
       action: toggleDashboardLayoutEditing,
     },
   ]
@@ -1122,7 +1158,8 @@ const dashboardDynamicButtonMenuItems = computed<DynamicButtonMenuItem[] | undef
       title: t('dashboard.resetLayout'),
       icon: 'mdi-restore',
       color: 'warning',
-      permission: 'admin',
+      permission: 'dashboard',
+      feature: PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE,
       action: resetDashboardGridLayout,
     })
   }
@@ -1131,7 +1168,8 @@ const dashboardDynamicButtonMenuItems = computed<DynamicButtonMenuItem[] | undef
     title: t('dashboard.settings'),
     icon: 'mdi-tune',
     color: 'info',
-    permission: 'admin',
+    permission: 'dashboard',
+    feature: PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE,
     action: openDashboardSettings,
   })
 
@@ -1141,7 +1179,8 @@ const dashboardDynamicButtonMenuItems = computed<DynamicButtonMenuItem[] | undef
 useDynamicButton({
   icon: 'mdi-view-dashboard-edit',
   menuItems: dashboardDynamicButtonMenuItems,
-  permission: 'admin',
+  permission: 'dashboard',
+  feature: PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE,
   show: computed(() => appMode.value && route.path === '/dashboard'),
 })
 
@@ -2040,7 +2079,7 @@ onBeforeUnmount(() => {
   </div>
 
   <Teleport to="body" v-if="!appMode && route.path === '/dashboard'">
-    <div v-if="canAdmin" class="compact-fab-stack">
+    <div v-if="canCustomizeDashboard" class="compact-fab-stack">
       <VFab
         icon="mdi-tune"
         color="info"
