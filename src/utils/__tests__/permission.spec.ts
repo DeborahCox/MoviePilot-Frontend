@@ -107,7 +107,9 @@ describe('dashboard permission category', () => {
 
     expect(Object.keys(disabledFeatures)).toHaveLength(USER_PERMISSION_FEATURES.length)
     expect(
-      USER_PERMISSION_FEATURES.every(feature => disabledFeatures[feature.key] === (feature.defaultEnabledForMember ?? true)),
+      USER_PERMISSION_FEATURES.every(
+        feature => disabledFeatures[feature.key] === (feature.defaultEnabledForMember ?? true),
+      ),
     ).toBe(true)
     expect(Object.values(buildDefaultFeaturePermissions(true)).every(enabled => enabled === true)).toBe(true)
     expect(buildPluginPermissionFeatureKey('demo')).toBe('plugin.demo.main')

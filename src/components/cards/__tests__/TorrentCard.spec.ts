@@ -97,11 +97,7 @@ function createContext(overrides: ContextOverrides = {}): Context {
   }
 }
 
-async function renderCard(
-  context: Context,
-  more: Context[] = [],
-  filterForm?: Record<string, string[]>,
-) {
+async function renderCard(context: Context, more: Context[] = [], filterForm?: Record<string, string[]>) {
   return renderWithProviders(TorrentCard, {
     global: { stubs: { VImg: ImageStub } },
     props: { more, torrent: context, ...(filterForm ? { filterForm } : {}) },

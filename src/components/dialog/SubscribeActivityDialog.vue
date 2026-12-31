@@ -1903,7 +1903,9 @@ onBeforeUnmount(() => {
                                       :class="resource.decision === 'submitted' ? 'activity-success' : 'activity-muted'"
                                     />
                                     <span>
-                                      {{ resource.reason || t(`subscriptionActivity.decisionLabel.${resource.decision}`) }}
+                                      {{
+                                        resource.reason || t(`subscriptionActivity.decisionLabel.${resource.decision}`)
+                                      }}
                                     </span>
                                   </span>
                                 </td>

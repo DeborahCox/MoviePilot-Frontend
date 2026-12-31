@@ -74,10 +74,7 @@ describe('MediaServerInfoDialog Plex timeout', () => {
     await fireEvent.click(screen.getByRole('button', { name: '确认' }))
 
     expect(mocks.apiGet).toHaveBeenCalledWith('user/', { feedback: 'silent' })
-    expect(onChange).toHaveBeenCalledWith(
-      expect.objectContaining({ allowed_users: ['alice'] }),
-      'Plex',
-    )
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ allowed_users: ['alice'] }), 'Plex')
   })
 
   it('shows the 30-second default and saves the configured Plex timeout', async () => {

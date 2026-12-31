@@ -436,10 +436,7 @@ useNativePageHeader({
             </VChip>
             <VMenu activator="parent" :close-on-content-click="false" scrim class="edition-filter-overlay">
               <VCard :max-width="isTieredEdition(key) ? '30rem' : '20rem'">
-                <VCardText
-                  class="filter-menu-content"
-                  :class="{ 'filter-menu-tiered': isTieredEdition(key) }"
-                >
+                <VCardText class="filter-menu-content" :class="{ 'filter-menu-tiered': isTieredEdition(key) }">
                   <!-- 版本维度选项较多时：原串 chip + 保守分组手风琴（实现见 TieredEditionPanel） -->
                   <TieredEditionPanel
                     v-if="isTieredEdition(key)"
@@ -854,5 +851,4 @@ useNativePageHeader({
     gap: 0.375rem;
   }
 }
-
 </style>
