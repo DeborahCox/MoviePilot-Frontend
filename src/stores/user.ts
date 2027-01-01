@@ -2,9 +2,13 @@ import type { User } from '@/api/types'
 import { clearSharedDialogs } from '@/composables/useSharedDialog'
 import { defineStore } from 'pinia'
 import type { userState } from '@/stores/types'
-import { DEFAULT_PERMISSIONS, normalizeUserPermissions } from '@/utils/permission'
+import { createSessionRequest } from '@/utils/sharedDataCache'
+import { DEFAULT_PERMISSIONS, normalizeUserPermissions, sessionPermissions } from '@/utils/permission'
 
-let pendingUserHydration: Promise<boolean> | null = null
+const userHydration = createSessionRequest<boolean>()
+// Pinia 恢复旧快照时会合并缺省值，无法靠字段存在性区分旧快照和明确撤销。
+// 每个浏览器会话首次访问时重新确认一次，登录响应已经包含最新权限。
+const verifiedUsers = new WeakSet<object>()
 
 export const useUserStore = defineStore('user', {
   state: (): userState => ({
@@ -49,40 +53,41 @@ export const useUserStore = defineStore('user', {
       this.setAvatar(payload.avatar)
       this.setLevel(payload.level)
       this.setPermissions(payload.permissions)
+      verifiedUsers.add(this)
     },
     /** 令牌仍在但本地用户快照缺失时，从服务端补回当前账号身份与权限并落盘。 */
     async ensureCurrentUserLoaded(): Promise<boolean> {
-      if (this.userID >= 0) return true
-      if (pendingUserHydration) return pendingUserHydration
-      pendingUserHydration = (async () => {
+      const ready = () => this.userID >= 0 && verifiedUsers.has(this)
+      if (ready()) return true
+      return userHydration.run(this, async (signal, isCurrent) => {
         try {
           // 按需动态引入 api，避免 stores/index -> auth -> user -> api -> stores 的顶层循环依赖。
           const { default: api } = await import('@/api')
+          if (!isCurrent() || ready()) return false
           const current = await api.get<User>('user/current', {
+            signal,
             feedback: 'silent',
             skipNavigationCancellation: true,
           })
-          if (!current || typeof current.id !== 'number') return false
+          if (!isCurrent() || ready() || !current || typeof current.id !== 'number') return false
           this.loginUser({
             superUser: Boolean(current.is_superuser),
             userID: current.id,
             userName: current.name || '',
             avatar: current.avatar || '',
             level: this.level,
-            permissions: current.permissions || {},
+            permissions: sessionPermissions(current.permissions),
           })
           this.$persist?.()
           return true
         } catch {
           return false
-        } finally {
-          pendingUserHydration = null
         }
-      })()
-      return pendingUserHydration
+      })
     },
     reset() {
-      pendingUserHydration = null
+      verifiedUsers.delete(this)
+      userHydration.reset(this)
       this.setSuperUser(false)
       this.setUserID(-1)
       this.setUserName('')

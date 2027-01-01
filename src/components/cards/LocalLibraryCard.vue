@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import MediaArtworkPlaceholder, { type ArtworkPlaceholderKind } from '@/components/MediaArtworkPlaceholder.vue'
-import { formatEpisodeCode, localResource } from '@/utils/localLibrary'
+import { getProxyImageUrl } from '@/utils/imageUtils'
+import { formatEpisodeCode, LOCAL_SERVER, localResource, mediaServerResource } from '@/utils/localLibrary'
 
 /** 本地媒体库海报卡、专辑方卡与单集横版剧照卡共用的轻量条目结构。 */
 export interface LocalLibraryCardItem {
@@ -29,24 +30,31 @@ export interface LocalLibraryCardItem {
   played?: boolean
   played_percentage?: number
   percent?: number
+  use_cookies?: boolean | null
 }
 
 /** 单张卡片的显示样式、替补图片与选中状态。 */
 interface Props {
   item: LocalLibraryCardItem
   variant?: 'poster' | 'episode'
+  /** 虚拟网格测得的卡片宽度，未测量时使用原规格。 */
+  columnWidth?: number
   fallbackArtwork?: string
   active?: boolean
+  /** 条目所属媒体服务器；缺省为内置本地媒体库。 */
+  server?: string
 }
 
 const props = withDefaults(defineProps<Props>(), {
   variant: 'poster',
   fallbackArtwork: '',
   active: false,
+  server: '',
 })
 
 const emit = defineEmits<{
-  open: [item: LocalLibraryCardItem]
+  /** 详情可复用实际加载的小图档位，不传资源地址。 */
+  open: [item: LocalLibraryCardItem, previewWidth?: 512]
   play: [item: LocalLibraryCardItem]
 }>()
 
@@ -76,28 +84,60 @@ const durationText = computed(() => {
   return t('localLibrary.durationMinutes', { minutes: Math.max(1, Math.round(ms / 60000)) })
 })
 
+/** 按条目所在服务器解析图片：本地库走内置代理流，其他媒体服务器走统一图片代理。 */
+function resolveImage(raw?: string, posterWidth?: 512 | 768 | 1280): string {
+  if (!raw) return ''
+  if (!props.server || props.server === LOCAL_SERVER) return localResource(raw, posterWidth)
+  return (
+    mediaServerResource(raw, props.server) ||
+    getProxyImageUrl(raw, { maxWidth: 480, useCookies: Boolean(props.item.use_cookies) })
+  )
+}
+
 const rawPosterSrc = computed(() =>
-  localResource(props.item.poster || props.item.image || props.item.thumb || props.fallbackArtwork),
+  resolveImage(props.item.poster || props.item.image || props.item.thumb || props.fallbackArtwork, 768),
 )
 
+// 只为网格竖版海报提供候选。浏览器会随列宽、缩放和显示器密度重新选图。
+const smallPoster = computed(() => {
+  if (!props.columnWidth || isMusicItem.value || !props.item.poster || props.variant !== 'poster') return ''
+  if (props.server && props.server !== LOCAL_SERVER) return ''
+  const url = localResource(props.item.poster, 512)
+  return url !== rawPosterSrc.value ? url : ''
+})
+const posterCandidates = computed(() =>
+  smallPoster.value ? `${smallPoster.value} 512w, ${rawPosterSrc.value} 768w` : undefined,
+)
+// 为封面裁切、悬停放大和非整数像素保留余量，宁可提前选用较清晰的档位。
+const posterSizes = computed(() =>
+  smallPoster.value && props.columnWidth ? `${Math.ceil(props.columnWidth * 1.2)}px` : undefined,
+)
+const loadedSmallPoster = ref(false)
+
 const rawEpisodeSrc = computed(() =>
-  localResource(
+  resolveImage(
     props.item.thumb || props.item.backdrop || props.fallbackArtwork || props.item.poster || props.item.image,
+    1280,
   ),
 )
 
 const isImageLoaded = ref(false)
 const imageError = ref(false)
 watch([rawPosterSrc, rawEpisodeSrc], () => {
+  loadedSmallPoster.value = false
   isImageLoaded.value = false
   imageError.value = false
 })
 
-function handleImageLoad() {
+/** 当前图片已经解码，允许淡入。 */
+function handleImageLoad(src?: string) {
+  loadedSmallPoster.value = Boolean(src && src === smallPoster.value)
   isImageLoaded.value = true
 }
 
+/** 取图失败时显示原有占位内容。 */
 function handleImageError() {
+  loadedSmallPoster.value = false
   isImageLoaded.value = false
   imageError.value = true
 }
@@ -167,7 +207,8 @@ const posterSubtitle = computed(() => {
 
 /** 把当前可见条目交给父页面导航。 */
 function handleOpen() {
-  emit('open', props.item)
+  if (loadedSmallPoster.value) emit('open', props.item, 512)
+  else emit('open', props.item)
 }
 
 /** 快捷播放只触发一次播放请求，不再冒泡到卡片的详情导航。 */
@@ -265,6 +306,8 @@ function handleQuickPlay(event: Event) {
       <VImg
         v-if="hasPosterImage"
         :src="rawPosterSrc"
+        :srcset="posterCandidates"
+        :sizes="posterSizes"
         :aspect-ratio="isMusicItem ? 1 : 2 / 3"
         transition="fade-transition"
         cover

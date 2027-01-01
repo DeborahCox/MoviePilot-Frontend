@@ -36,6 +36,7 @@ const vuetifyTheme = useTheme()
 const userStore = useUserStore()
 const pluginRuntimeStore = usePluginRuntimeStore()
 const userPermissionContext = computed(() => buildUserPermissionContext(userStore.superUser, userStore.permissions))
+const canBrowseLibrary = computed(() => hasPermission(userPermissionContext.value, 'library'))
 const canDiscovery = computed(() => hasPermission(userPermissionContext.value, 'discovery'))
 const canCustomizeDashboard = computed(() =>
   hasFeaturePermission(userPermissionContext.value, PERMISSION_FEATURE.DASHBOARD_CUSTOMIZE, 'dashboard'),
@@ -385,15 +386,19 @@ function canUseDashboardItem(item: DashboardItem): boolean {
   const hasCardFeature =
     !requiredFeature || hasFeaturePermission(userPermissionContext.value, requiredFeature, 'dashboard')
   return (
+    (!['library', 'playing', 'latest'].includes(item.id) || canBrowseLibrary.value) &&
     (item.id !== 'mediaRecommend' || canDiscovery.value) &&
     (item.id !== 'quickActions' || canUseQuickActions.value) &&
     hasCardFeature
   )
 }
 
+// 保存的自定义布局可以跨权限变化保留，渲染和编辑只使用此刻可见的组件。
+const visibleDashboardConfigs = computed(() => dashboardConfigs.value.filter(item => canUseDashboardItem(item)))
+
 // 当前启用且可渲染的仪表板 Grid 项。
 const dashboardGridItems = computed<DashboardGridItem[]>(() =>
-  dashboardConfigs.value
+  visibleDashboardConfigs.value
     .filter(
       item => enableConfig.value[buildPluginDashboardId(item.id, item.key)] && item.cols && canUseDashboardItem(item),
     )
@@ -409,7 +414,7 @@ const dashboardGridItems = computed<DashboardGridItem[]>(() =>
 )
 
 // 设置弹窗只展示当前用户实际可用的仪表盘组件。
-const dashboardSettingsItems = computed(() => dashboardConfigs.value.filter(item => canUseDashboardItem(item)))
+const dashboardSettingsItems = visibleDashboardConfigs
 
 // 标记仪表板首屏仍在准备中，让 App 在页面实际可见前继续保留启动层。
 function beginDashboardLaunchGate() {

@@ -28,7 +28,13 @@ import type { MediaInfo, Site } from '@/api/types'
 import router from '@/router'
 import { useUserStore, useGlobalSettingsStore } from '@/stores'
 import { mediaTypeDict } from '@/api/constants'
-import { buildUserPermissionContext, hasFeaturePermission, hasMediaSubscribePermission, hasPermission, PERMISSION_FEATURE } from '@/utils/permission'
+import {
+  buildUserPermissionContext,
+  hasFeaturePermission,
+  hasMediaSubscribePermission,
+  hasPermission,
+  PERMISSION_FEATURE,
+} from '@/utils/permission'
 import { openSharedDialog } from '@/composables/useSharedDialog'
 import {
   getMediaSubscribeIdentity,

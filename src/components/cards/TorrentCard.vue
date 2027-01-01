@@ -129,7 +129,12 @@ interface FilterTag {
 }
 
 /** 白名单按来源字段/class 判定，不按文案猜测；同值重复只保留第一个可点入口。 */
-function createFilterTag(key: string, value: string | undefined, dimension: string, className: string): FilterTag | null {
+function createFilterTag(
+  key: string,
+  value: string | undefined,
+  dimension: string,
+  className: string,
+): FilterTag | null {
   if (!value) return null
   return {
     key,
@@ -323,7 +328,9 @@ watch(
             <span class="filter-tag-label">{{ tag.value }}</span>
             <span class="filter-tag-slot" aria-hidden="true">
               <svg class="filter-tag-funnel" viewBox="0 0 24 24"><path d="M3,4H21L14,12V19L10,21V12L3,4Z" /></svg>
-              <svg class="filter-tag-check" viewBox="0 0 24 24"><path d="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z" /></svg>
+              <svg class="filter-tag-check" viewBox="0 0 24 24">
+                <path d="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z" />
+              </svg>
             </span>
           </VChip>
 
@@ -342,7 +349,9 @@ watch(
               <span class="filter-tag-label">{{ entry.label }}</span>
               <span class="filter-tag-slot" aria-hidden="true">
                 <svg class="filter-tag-funnel" viewBox="0 0 24 24"><path d="M3,4H21L14,12V19L10,21V12L3,4Z" /></svg>
-                <svg class="filter-tag-check" viewBox="0 0 24 24"><path d="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z" /></svg>
+                <svg class="filter-tag-check" viewBox="0 0 24 24">
+                  <path d="M9,16.17L4.83,12L3.41,13.41L9,19L21,7L19.59,5.59L9,16.17Z" />
+                </svg>
               </span>
             </template>
             <template v-else>{{ entry.label }}</template>
@@ -426,7 +435,9 @@ watch(
 .filter-tag-chip {
   position: relative;
   cursor: pointer;
-  transition: box-shadow 180ms ease-out, filter 180ms ease-out;
+  transition:
+    box-shadow 180ms ease-out,
+    filter 180ms ease-out;
 }
 
 .filter-tag-chip:hover {
@@ -442,7 +453,9 @@ watch(
 .filter-tag-chip--selected,
 .filter-tag-chip--selected:hover {
   font-weight: 600 !important;
-  box-shadow: 0 0 0 2px rgb(var(--v-theme-surface)), 0 0 0 4px rgb(var(--v-theme-primary)) !important;
+  box-shadow:
+    0 0 0 2px rgb(var(--v-theme-surface)),
+    0 0 0 4px rgb(var(--v-theme-primary)) !important;
 }
 
 .filter-tag-chip--selected:focus-visible {

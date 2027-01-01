@@ -3,7 +3,9 @@ import {
   buildDefaultFeaturePermissions,
   buildPluginPermissionFeatureKey,
   buildUserPermissionContext,
+  canLoadMediaSources,
   DEFAULT_PERMISSIONS,
+  sessionPermissions,
   filterItemsByPermission,
   filterMenusByPermission,
   hasAllPermissions,
@@ -14,8 +16,48 @@ import {
   normalizeUserPermissions,
   PERMISSION_FEATURE,
   USER_PERMISSION_FEATURES,
+  type UserPermissionFeatureMap,
 } from '@/utils/permission'
 import { describe, expect, it } from 'vitest'
+
+describe('permission utilities', () => {
+  it('区分旧接口缺失字段与已返回的空授权，媒体来源按服务端任一分类判断', () => {
+    expect(sessionPermissions()).toEqual(DEFAULT_PERMISSIONS)
+    expect(canLoadMediaSources(false, sessionPermissions({}))).toBe(false)
+    expect(canLoadMediaSources(true, sessionPermissions({}))).toBe(true)
+    expect(canLoadMediaSources(false, sessionPermissions({ agent: true }))).toBe(false)
+    for (const role of ['search', 'manage', 'subscribe', 'discovery']) {
+      expect(canLoadMediaSources(false, sessionPermissions({ [role]: true }))).toBe(true)
+    }
+    expect(
+      canLoadMediaSources(false, sessionPermissions({ search: true, features: { 'search.resource': false } })),
+    ).toBe(false)
+    expect(
+      canLoadMediaSources(
+        false,
+        sessionPermissions({ subscribe: true, search: true, features: { 'search.resource': false } }),
+      ),
+    ).toBe(true)
+  })
+
+  it('normalizes legacy permissions and filters invalid feature values', () => {
+    const normalized = normalizeUserPermissions({
+      discovery: false,
+      features: {
+        enabled: true,
+        invalid: 'yes',
+      } as unknown as UserPermissionFeatureMap,
+    })
+
+    expect(normalized).toEqual({
+      ...DEFAULT_PERMISSIONS,
+      discovery: false,
+      features: { ...DEFAULT_PERMISSIONS.features, enabled: true },
+    })
+    expect(normalized.features).not.toHaveProperty('invalid')
+    expect(normalizeUserPermissions(null)).toEqual(DEFAULT_PERMISSIONS)
+  })
+})
 
 describe('dashboard permission category', () => {
   it('keeps dashboard disabled by default with safe feature defaults', () => {
@@ -107,7 +149,9 @@ describe('dashboard permission category', () => {
 
     expect(Object.keys(disabledFeatures)).toHaveLength(USER_PERMISSION_FEATURES.length)
     expect(
-      USER_PERMISSION_FEATURES.every(feature => disabledFeatures[feature.key] === (feature.defaultEnabledForMember ?? true)),
+      USER_PERMISSION_FEATURES.every(
+        feature => disabledFeatures[feature.key] === (feature.defaultEnabledForMember ?? true),
+      ),
     ).toBe(true)
     expect(Object.values(buildDefaultFeaturePermissions(true)).every(enabled => enabled === true)).toBe(true)
     expect(buildPluginPermissionFeatureKey('demo')).toBe('plugin.demo.main')

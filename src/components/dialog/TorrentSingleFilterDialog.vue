@@ -117,7 +117,14 @@ function updateFilter(values: string[]) {
           @clear="emit('clearFilter', props.filterKey)"
         />
 
-        <VChipGroup v-else :model-value="filterValues" column multiple class="filter-options" @update:model-value="updateFilter">
+        <VChipGroup
+          v-else
+          :model-value="filterValues"
+          column
+          multiple
+          class="filter-options"
+          @update:model-value="updateFilter"
+        >
           <VChip
             v-for="option in options"
             :key="option"
@@ -194,5 +201,4 @@ function updateFilter(values: string[]) {
   color: rgb(var(--v-theme-primary));
   font-weight: 600;
 }
-
 </style>

@@ -287,6 +287,26 @@ export interface SubscribeCalendarPage {
   total: number
 }
 
+/** 当前用户权限范围内的各媒体类型订阅计数。 */
+export interface SubscribeTypeCounts {
+  all: number
+  movie: number
+  tv: number
+  music: number
+}
+
+/** 支持服务端筛选、搜索与排序的订阅分页响应。 */
+export interface SubscribePage {
+  /** 协商增量时每 24 条记录的有序版本，旧服务器不返回此字段。 */
+  block_versions?: string[]
+  items: Subscribe[]
+  total: number
+  page: number
+  count: number
+  has_more: boolean
+  type_counts?: SubscribeTypeCounts
+}
+
 /** 订阅删除成功后的机器可判断结果。 */
 export interface SubscribeDeletionResult {
   // 数据库删除事务已提交
@@ -2281,6 +2301,8 @@ export interface MediaServerPlayItem {
   title: string
   // 副标题
   subtitle?: string
+  // 最近入库的剧情简介，旧服务端或未提供简介的条目可省略
+  overview?: string
   // 发行年份
   year?: string | number
   // 类型

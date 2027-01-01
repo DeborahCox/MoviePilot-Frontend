@@ -1,8 +1,4 @@
-import {
-  EDITION_GROUP_NAMES,
-  EDITION_GROUP_ORDER,
-  groupEditionOptions,
-} from '@/utils/editionGroup'
+import { EDITION_GROUP_NAMES, EDITION_GROUP_ORDER, groupEditionOptions } from '@/utils/editionGroup'
 import { describe, expect, it } from 'vitest'
 
 describe('groupEditionOptions', () => {
@@ -23,7 +19,12 @@ describe('groupEditionOptions', () => {
 
     expect(groups.map(group => group.id)).toEqual(EDITION_GROUP_ORDER)
     expect(groups.map(group => group.name)).toEqual(Object.values(EDITION_GROUP_NAMES))
-    expect(groups.flatMap(group => group.items).slice().sort()).toEqual(values.slice().sort())
+    expect(
+      groups
+        .flatMap(group => group.items)
+        .slice()
+        .sort(),
+    ).toEqual(values.slice().sort())
     expect([...(groups.find(group => group.id === 'other')?.items ?? [])].sort()).toEqual(
       ['全网', 'HDR10 DoVi', 'UHD HDR'].sort(),
     )
@@ -33,26 +34,21 @@ describe('groupEditionOptions', () => {
   })
 
   it('prefers the longest medium token instead of guessing a shorter bucket', () => {
-    const groups = groupEditionOptions(['UHD BluRay REMUX DV', 'UHD BluRay', 'BluRay REMUX', 'BluRayPlus', 'WEB-DL HDR'])
-
-    expect(groups.find(group => group.id === 'uhd')?.items).toEqual([
+    const groups = groupEditionOptions([
       'UHD BluRay REMUX DV',
       'UHD BluRay',
+      'BluRay REMUX',
       'BluRayPlus',
+      'WEB-DL HDR',
     ])
+
+    expect(groups.find(group => group.id === 'uhd')?.items).toEqual(['UHD BluRay REMUX DV', 'UHD BluRay', 'BluRayPlus'])
     expect(groups.find(group => group.id === 'bd')?.items).toEqual(['BluRay REMUX'])
     expect(groups.find(group => group.id === 'webdl')?.items).toEqual(['WEB-DL HDR'])
   })
 
   it('routes ambiguous or medium-less strings to the last group', () => {
-    const groups = groupEditionOptions([
-      'UHD BluRay WEB-DL',
-      'BluRay WEB',
-      '全网',
-      'HDR10 DoVi',
-      'UHD HDR',
-      'UHD',
-    ])
+    const groups = groupEditionOptions(['UHD BluRay WEB-DL', 'BluRay WEB', '全网', 'HDR10 DoVi', 'UHD HDR', 'UHD'])
 
     expect([...(groups.find(group => group.id === 'other')?.items ?? [])].sort()).toEqual(
       ['UHD BluRay WEB-DL', 'BluRay WEB', '全网', 'HDR10 DoVi', 'UHD HDR'].sort(),

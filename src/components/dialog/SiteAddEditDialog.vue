@@ -44,7 +44,11 @@ const siteForm = ref<Site>({
 // 提示框
 const $toast = useToast()
 
-const { state: connectionState, run: runConnectionTest, reset: resetConnectionTest } = useConnectionTest({
+const {
+  state: connectionState,
+  run: runConnectionTest,
+  reset: resetConnectionTest,
+} = useConnectionTest({
   category: 'site',
   snapshotOf: () => ({
     name: siteForm.value?.name,

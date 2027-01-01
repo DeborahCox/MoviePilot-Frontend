@@ -315,8 +315,8 @@ describe('TorrentFilterBar tiered edition panel', () => {
     // 常用栏已删除（用户裁决）：面板内不允许再出现 quick 行
     expect(result.container.querySelectorAll('.edition-quick')).toHaveLength(0)
     expect(
-      Array.from(result.container.querySelectorAll<HTMLElement>('[data-testid="edition-group-head"]')).map(
-        head => head.querySelector('.edition-group-name')?.textContent?.trim(),
+      Array.from(result.container.querySelectorAll<HTMLElement>('[data-testid="edition-group-head"]')).map(head =>
+        head.querySelector('.edition-group-name')?.textContent?.trim(),
       ),
     ).toEqual(['UHD蓝光', '蓝光', 'WEB-DL', 'WEB', '其他·未识别'])
     expect(result.container.textContent).toMatch(/已选\s*1\s*\/\s*共\s*14/)
@@ -326,7 +326,9 @@ describe('TorrentFilterBar tiered edition panel', () => {
     expect(chips.some(chip => chip.dataset.value === 'UHD BluRay REMUX DV')).toBe(true)
     expect(chips.find(chip => chip.dataset.value === 'UHD BluRay REMUX')).toHaveAttribute('aria-checked', 'true')
     expect(
-      result.container.querySelector<HTMLElement>('[data-testid="edition-group-head"] .edition-group-badge')?.textContent?.trim(),
+      result.container
+        .querySelector<HTMLElement>('[data-testid="edition-group-head"] .edition-group-badge')
+        ?.textContent?.trim(),
     ).toBe('1')
 
     result.unmount()
@@ -378,7 +380,10 @@ describe('TorrentFilterBar tiered edition panel', () => {
 
     // 再次点击取消全选 → 该组值全部移除
     await fireEvent.click(bdCheck as HTMLElement)
-    expect(emitted()['update:filterForm']).toEqual([['edition', bdItems], ['edition', []]])
+    expect(emitted()['update:filterForm']).toEqual([
+      ['edition', bdItems],
+      ['edition', []],
+    ])
   })
 
   it('hides the panel-level select-all button for tiered edition', async () => {

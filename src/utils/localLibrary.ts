@@ -117,17 +117,35 @@ export function updateDashboardMediaServer(userId: number, server: string): void
   librarySelection(userId, 'dashboard', server)
 }
 
-/** 只允许代理到当前实例的媒体资源，保留反代子路径并丢弃服务端返回的主机。 */
-export function localResource(raw?: string | null) {
+/** 将指定媒体服务器的代理资源映射到当前实例，保留反代子路径并丢弃后端主机。 */
+export function mediaServerResource(
+  raw: string | null | undefined,
+  server: string | undefined,
+  posterWidth?: 512 | 768 | 1280,
+): string {
   if (!raw) return ''
   try {
     const url = new URL(raw, location.href)
-    const match = url.pathname.match(/\/api\/v1\/mediaserver\/(stream|chapter-image|stream-subtitle)$/)
-    if (!match || url.searchParams.get('server') !== LOCAL_SERVER) return ''
+    const match = url.pathname.match(/\/api\/v1\/mediaserver\/(stream|chapter-image|stream-subtitle|stream-lyrics)$/)
+    if (!match || !server || url.searchParams.get('server') !== server) return ''
+    // 仅内建库的作品图片使用缩略图，外部服务器、封面、章节及播放地址保持原查询。
+    if (
+      server === LOCAL_SERVER &&
+      posterWidth &&
+      match[1] === 'chapter-image' &&
+      ['-1', '-2', '-3'].includes(url.searchParams.get('index') ?? '')
+    ) {
+      url.searchParams.set('poster_width', String(posterWidth))
+    }
     return new URL(import.meta.env.VITE_API_BASE_URL + 'mediaserver/' + match[1] + url.search, location.href).href
   } catch {
     return ''
   }
+}
+
+/** 本地库图片与音视频只接受绑定内置服务器的同源代理地址。 */
+export function localResource(raw?: string | null, posterWidth?: 512 | 768 | 1280) {
+  return mediaServerResource(raw, LOCAL_SERVER, posterWidth)
 }
 
 /** 服务端会用 null 表示没有季集信息，特别篇的季号 0 则要保留。 */
@@ -137,18 +155,62 @@ export function formatEpisodeCode(row?: { season_number?: number | null; episode
   return season + 'E' + String(row.episode_number).padStart(2, '0')
 }
 
-/** 默认只替换浏览器无法确认支持的 MKV，合并库不能跨文件选用其他版本的兼容流。 */
-export function defaultLocalSource(sources: { id: string; container?: string; compatible_source_id?: string }[] = []) {
-  const first = sources[0]
-  if (
-    first?.container !== 'mkv' ||
-    !first.compatible_source_id ||
-    document.createElement('video').canPlayType('video/x-matroska') === 'probably'
-  ) {
-    return first?.id ?? ''
+/** 仅使用媒体服务器给出的封装和默认轨道做预判，未知格式交由浏览器尝试。 */
+interface PlaybackSource {
+  id: string
+  container?: string
+  compatible_source_id?: string
+  streams?: { type: string; codec?: string; is_default?: boolean }[]
+}
+
+/** 浏览器对封装和默认音视频轨分别判定，避免能显示画面却没有声音。 */
+export function prefersCompatibleSource(source?: PlaybackSource): boolean {
+  const container = source?.container?.toLowerCase()
+  if (!source || container === 'hls') return false
+  const video = document.createElement('video')
+  if (container === 'mkv' && video.canPlayType('video/x-matroska') !== 'probably') return true
+  const formats: Record<string, string> = {
+    avi: 'video/x-msvideo',
+    webm: 'video/webm',
+    ts: 'video/mp2t',
+    m2ts: 'video/mp2t',
+    mts: 'video/mp2t',
+    mov: 'video/quicktime',
+    mpg: 'video/mpeg',
+    mpeg: 'video/mpeg',
   }
-  const compatible = sources.find(row => row.container === 'hls' && row.id === first.compatible_source_id)
-  return compatible?.id ?? first.id
+  if (container && Object.hasOwn(formats, container) && !video.canPlayType(formats[container])) return true
+
+  const tracks = source.streams ?? []
+  const videoCodec = tracks.find(track => track.type === 'video')?.codec?.toLowerCase()
+  const audio = tracks.filter(track => track.type === 'audio')
+  const audioCodec = (audio.find(track => track.is_default) ?? audio[0])?.codec?.toLowerCase()
+  const codecs: Record<string, string> = {
+    hevc: 'hvc1',
+    h265: 'hvc1',
+    av1: 'av01.0.08M.08',
+    vp9: 'vp09.00.10.08',
+    mpeg2video: 'mp4v.61',
+    mpeg4: 'mp4v.20.9',
+    ac3: 'ac-3',
+    eac3: 'ec-3',
+    dts: 'dtsc',
+    dca: 'dtsc',
+    truehd: 'mlpa',
+    flac: 'flac',
+    opus: 'opus',
+  }
+  if (container === 'webm') return false
+  return [videoCodec, audioCodec].some(
+    codec => codec && Object.hasOwn(codecs, codec) && !video.canPlayType('video/mp4; codecs="' + codecs[codec] + '"'),
+  )
+}
+
+/** 合并版本只能使用服务端为当前原画明确提供的兼容流。 */
+export function defaultLocalSource(sources: PlaybackSource[] = []) {
+  const first = sources[0]
+  if (!first?.compatible_source_id || !prefersCompatibleSource(first)) return first?.id ?? ''
+  return sources.find(row => row.container === 'hls' && row.id === first.compatible_source_id)?.id ?? first.id
 }
 
 /** 结合视频宽高（兼容裁切黑边的宽银幕与竖屏片源）推断常见分辨率档位。 */

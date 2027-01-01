@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import api from '@/api'
+import { guardPlayback, playbackClock, type ControlledManifest } from '@/utils/localPlaybackControl'
 import { localSeasonEpisodes } from '@/api/localEpisodes'
+import { useUserStore } from '@/stores'
+import { notifyLocalWatchChange } from '@/composables/useLocalWatchRefresh'
+import { closeGlobalAudioPlayer } from '@/composables/useGlobalAudioPlayer'
 import { getApiErrorMessage, resolveConnectionFailureReason } from '@/api/client'
 import { isAxiosError } from 'axios'
 import MediaArtworkPlaceholder from '@/components/MediaArtworkPlaceholder.vue'
@@ -9,8 +13,9 @@ import {
   formatEpisodeCode,
   formatVideoResolution,
   LOCAL_SERVER,
-  localResource,
+  mediaServerResource,
   localSourceChoices,
+  prefersCompatibleSource,
 } from '@/utils/localLibrary'
 import type Hls from 'hls.js'
 
@@ -50,6 +55,8 @@ interface MediaSource {
 /** 已授权条目的展示信息、剧集关系和版本列表。 */
 interface PlayDetail {
   item_id: string
+  /** 服务端解析出的 MoviePilot 配置名，兼容未指定来源的旧链接。 */
+  server?: string
   title: string
   original_title?: string
   item_type: string
@@ -67,6 +74,7 @@ interface PlayDetail {
   duration_ms?: number
   played?: boolean
   played_percentage?: number
+  unplayed_count?: number
   media_sources?: MediaSource[]
 }
 
@@ -102,9 +110,13 @@ interface ManifestChapter {
 }
 
 /** 一次播放所绑定的来源、断点和进度会话。 */
-interface StreamManifest {
+interface StreamManifest extends ControlledManifest {
   content_url: string
-  play_session_id: string
+  /** 本地视频当前版本的已看起点，达到时立即上报，播放仍可继续。 */
+  completion_position_ms?: number
+  /** 外部服务器当前原画在 MP 上可用的 HLS 主清单。 */
+  compatible_url?: string
+  server?: string
   media_source_id: string
   resume_position_ms?: number
   duration_ms?: number
@@ -158,7 +170,16 @@ interface WebkitDocument extends Document {
 
 const route = useRoute()
 const router = useRouter()
+const userStore = useUserStore()
 const { t } = useI18n()
+let closeControl: (() => void) | undefined
+// 切换路由时先用上一会话的来源结算进度，再替换为新来源。
+const activeServer = ref<string | undefined>(LOCAL_SERVER)
+
+/** 仅使用当前服务器的 MP 代理，兼容反代域名、HTTPS 与子路径部署。 */
+function playbackResource(raw?: string | null): string {
+  return mediaServerResource(raw, activeServer.value)
+}
 
 const stageRef = ref<HTMLElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
@@ -167,6 +188,10 @@ const timelineRef = ref<HTMLElement | null>(null)
 const detail = ref<PlayDetail>()
 const manifest = ref<StreamManifest>()
 const selectedSourceId = ref('')
+// 外部服务器转码仍使用原画的版本号上报进度。切换条目后重新判断能力。
+const webCompatible = ref(false)
+const webTranscoding = ref(false)
+let playbackMode: 'auto' | 'original' | 'compatible' = 'auto'
 const queueEpisodes = ref<QueueEpisode[]>([])
 
 const loading = ref(true)
@@ -224,6 +249,8 @@ let reportSeq = 0
 let lastReportedAt = 0
 let sessionStarted = false
 let sessionStopped = false
+// 回执可能晚于切集。每份播放清单独立记录是否已发出片尾心跳和刷新通知。
+let completion = { sent: false, notified: false }
 let pendingSeekSeconds: number | null = null
 let hudHideTimer: ReturnType<typeof setTimeout> | undefined
 let splashTimer: ReturnType<typeof setTimeout> | undefined
@@ -240,12 +267,25 @@ const streamWaitMs = 30_000
 const playbackRequest = { timeout: streamWaitMs, feedback: 'silent', skipConnectionTracking: true } as const
 
 const sources = computed(() => detail.value?.media_sources ?? [])
-const sourceChoices = computed(() => localSourceChoices(sources.value, formatSourceLabel))
+const sourceChoices = computed(() => {
+  const choices = localSourceChoices(sources.value, formatSourceLabel)
+  if (!choices.length && webCompatible.value) {
+    choices.push({ id: '', title: t('localLibrary.player.directPlay') })
+  }
+  return choices
+})
 const activeSource = computed(() => sources.value.find(s => s.id === selectedSourceId.value) ?? sources.value[0])
-const isHlsSource = computed(() => activeSource.value?.container === 'hls')
+const isHlsSource = computed(() => webTranscoding.value || activeSource.value?.container === 'hls')
 const compatibleHlsSource = computed(() =>
-  sources.value.find(s => s.container === 'hls' && s.id !== selectedSourceId.value),
+  sources.value.find(s => s.container === 'hls' && s.id === activeSource.value?.compatible_source_id),
 )
+// 自动转码失败时给用户返回同一原画的入口，不能自动在两个地址之间反复重试。
+const originalSourceId = computed(() =>
+  webTranscoding.value
+    ? selectedSourceId.value
+    : sources.value.find(s => s.compatible_source_id === selectedSourceId.value)?.id,
+)
+const canSwitchCompatible = computed(() => !isHlsSource.value && (webCompatible.value || !!compatibleHlsSource.value))
 const chapters = computed(() => (manifest.value?.chapters ?? []).filter(c => !c.preview_only))
 
 const episodeCode = computed(() => formatEpisodeCode(detail.value))
@@ -433,9 +473,19 @@ function parseSubtitleCues(rawText: string): ParsedCue[] {
 function reportProgress(state: 'started' | 'playing' | 'paused' | 'stopped') {
   const el = videoRef.value
   const info = manifest.value
-  const itemId = detail.value?.item_id
-  if (!el || !info || !itemId || sessionStopped || !sessionStarted) return
-  if (state === 'playing' && Date.now() - lastReportedAt < 10000) return
+  const item = detail.value
+  if (!el || !info || !item?.item_id || sessionStopped || !sessionStarted) return
+  const server = info.server || activeServer.value
+  const position = Math.round(el.currentTime * 1000)
+  const durationMs = Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : undefined
+  // 服务端未探测到时长时，浏览器取得时长后也能及时上报。观看结果仍由服务端计算。
+  const boundary = info.completion_position_ms ?? (durationMs && Math.ceil(durationMs * 0.9))
+  const atCredits = server === LOCAL_SERVER && !!boundary && position >= boundary
+  const session = completion
+  const firstCreditsReport = atCredits && !session.sent
+  if (state === 'playing' && !firstCreditsReport && Date.now() - lastReportedAt < 10000) return
+  const userId = userStore.userID
+  if (atCredits) session.sent = true
   lastReportedAt = Date.now()
   if (state === 'stopped') sessionStopped = true
   const serial = ++reportSeq
@@ -443,25 +493,32 @@ function reportProgress(state: 'started' | 'playing' | 'paused' | 'stopped') {
     .post<{ reported: boolean }>(
       'mediaserver/progress',
       {
-        server: LOCAL_SERVER,
-        item_id: itemId,
+        server,
+        item_id: item.item_id,
         media_source_id: info.media_source_id,
         play_session_id: info.play_session_id,
         seq: serial,
         state,
         platform: 'Web',
-        position_ms: Math.round(el.currentTime * 1000),
-        duration_ms: Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : undefined,
+        position_ms: position,
+        duration_ms: durationMs,
         is_paused: el.paused,
         play_method: isHlsSource.value ? 'Transcode' : 'DirectPlay',
       },
       // 关闭或暂存页面时，断点仍需在路由跳转或页面冻结后完成发送。
-      state === 'stopped' || (state === 'paused' && document.hidden)
+      firstCreditsReport || state === 'stopped' || (state === 'paused' && document.hidden)
         ? { feedback: 'silent', skipNavigationCancellation: true, adapter: 'fetch', fetchOptions: { keepalive: true } }
         : { feedback: 'silent' },
     )
     .then(res => {
       if (info === manifest.value && serial === reportSeq) syncFailed.value = !res?.reported
+      if (atCredits && res?.reported && !session.notified && userId === userStore.userID) {
+        session.notified = true
+        notifyLocalWatchChange(
+          userId,
+          [item.item_id, item.season_id, item.series_id].filter((id): id is string => !!id),
+        )
+      }
     })
     .catch(() => {
       if (info === manifest.value && serial === reportSeq) syncFailed.value = true
@@ -470,6 +527,8 @@ function reportProgress(state: 'started' | 'playing' | 'paused' | 'stopped') {
 
 /** 使用当前条目结算播放记录，再释放流、字幕及媒体元素。 */
 function teardownVideo() {
+  closeControl?.()
+  closeControl = undefined
   reportProgress('stopped')
   clearHudTimer()
   finishWaiting()
@@ -490,6 +549,7 @@ function teardownVideo() {
   }
   sessionStarted = false
   sessionStopped = false
+  completion = { sent: false, notified: false }
   manifest.value = undefined
   loadedSubtitles.value = []
   isPlaying.value = false
@@ -527,10 +587,14 @@ function playbackFailure(error: unknown, fallback: string) {
 function handleWaiting() {
   if (!manifest.value || streamWaitTimer !== undefined || (!loading.value && videoRef.value?.paused)) return
   const unsupportedMkv =
-    loading.value && activeSource.value?.container === 'mkv' && !videoRef.value?.canPlayType('video/x-matroska')
+    loading.value &&
+    !isHlsSource.value &&
+    activeSource.value?.container?.toLowerCase() === 'mkv' &&
+    !videoRef.value?.canPlayType('video/x-matroska')
   buffering.value = true
   streamWaitTimer = setTimeout(
     () => {
+      if (unsupportedMkv && tryCompatible()) return
       failStream(t(unsupportedMkv ? 'localLibrary.unsupported' : 'localLibrary.player.streamUnavailable'))
     },
     unsupportedMkv ? 8_000 : isHlsSource.value ? 60_000 : streamWaitMs,
@@ -543,13 +607,13 @@ function retryPlayback() {
   return loadStreamForSource(detail.value.item_id, selectedSourceId.value, ++loadSeq, currentTime.value || null)
 }
 
-/** 并行解析本次版本的同源字幕，丢弃上一会话的迟到响应。 */
+/** 通过同源代理解析本次版本的字幕，兼容远端轨道编号并丢弃上一会话的迟到响应。 */
 async function fetchExternalSubtitles(subtitles: ManifestSubtitle[], seq: number) {
   loadedSubtitles.value = []
   activeSubtitleId.value = 'off'
   const tasks = subtitles.map(async (track, idx) => {
-    const path = localResource(track.url)
-    if (!path || !/\.(srt|vtt)(?:&|$)/i.test(path)) return null
+    const path = playbackResource(track.url)
+    if (!path) return null
     try {
       const response = await api.get<Blob>('mediaserver/stream-subtitle' + new URL(path).search, {
         ...playbackRequest,
@@ -595,16 +659,29 @@ async function loadStreamForSource(
   pendingSeekSeconds = preserveSeconds
 
   try {
+    const opened = playbackClock()
     const data = await api.get<StreamManifest>('mediaserver/stream-info', {
       ...playbackRequest,
-      params: { server: LOCAL_SERVER, itemid: itemId, media_source_id: sourceId || undefined },
+      params: {
+        playback_control: 1,
+        ...(activeServer.value !== LOCAL_SERVER && { web_playback: 1 }),
+        server: activeServer.value,
+        itemid: itemId,
+        media_source_id: sourceId || undefined,
+      },
     })
     if (seq !== loadSeq) return
     manifest.value = data
     if (data.duration_ms && data.duration_ms > 0) {
       duration.value = data.duration_ms / 1000
     }
-    const streamUrl = localResource(data.content_url)
+    const compatibleUrl = activeServer.value === LOCAL_SERVER ? '' : playbackResource(data.compatible_url)
+    webCompatible.value = !!compatibleUrl
+    webTranscoding.value =
+      webCompatible.value &&
+      (playbackMode === 'compatible' || (playbackMode === 'auto' && prefersCompatibleSource(activeSource.value)))
+    if (playbackMode === 'compatible' && !webTranscoding.value) throw new Error('HLS unavailable')
+    const streamUrl = webTranscoding.value ? compatibleUrl : playbackResource(data.content_url)
     if (!streamUrl) throw new Error('Invalid media route')
 
     if ((data.subtitles?.length ?? 0) > 0) {
@@ -617,18 +694,27 @@ async function loadStreamForSource(
     await nextTick()
     const el = videoRef.value
     if (!el || seq !== loadSeq) return
+    closeControl = guardPlayback(el, data, opened, message =>
+      failStream(message || t('localLibrary.player.leaseEnded')),
+    )
+    if (seq !== loadSeq) return
     updateMediaCapabilities()
 
     const resumeSec = preserveSeconds !== null ? preserveSeconds : (data.resume_position_ms ?? 0) / 1000
-    const useHls = sources.value.find(s => s.id === (sourceId || data.media_source_id))?.container === 'hls'
+    const useHls = isHlsSource.value
     handleWaiting()
 
     if (useHls) {
+      // WebKit 原生播放无需下载 hls.js，其他浏览器优先通过媒体源扩展衔接分片。
+      const nativeHls = el.canPlayType('application/vnd.apple.mpegurl')
+      if (nativeHls && navigator.vendor === 'Apple Computer, Inc.') {
+        el.src = streamUrl
+        el.load()
+        return
+      }
       const { default: HlsEngine } = await import('hls.js')
       if (seq !== loadSeq) return
-      // WebKit 优先原生 HLS，其他支持媒体源扩展的浏览器沿用 hls.js 处理分片衔接。
-      const nativeHls = el.canPlayType('application/vnd.apple.mpegurl')
-      if ((nativeHls && navigator.vendor === 'Apple Computer, Inc.') || !HlsEngine.isSupported()) {
+      if (!HlsEngine.isSupported()) {
         if (!nativeHls) throw new Error('HLS unavailable')
         el.src = streamUrl
         el.load()
@@ -670,13 +756,44 @@ async function loadStreamForSource(
   }
 }
 
+/** 仪表板可能返回整剧或季，按服务端真实条目标识选择未看完的一集。 */
+async function openSeriesEpisode(item: PlayDetail, seq: number, isCurrent: () => boolean) {
+  const server = activeServer.value
+  if (!server) throw new Error('Missing media server')
+  const seasons =
+    item.item_type === 'Season'
+      ? [item]
+      : await api.get<PlayDetail[]>('mediaserver/seasons', {
+          ...playbackRequest,
+          params: { server, itemid: item.item_id },
+        })
+  if (seq !== loadSeq) return
+  const ordered = [...seasons].sort((a, b) => Number(b.unplayed_count !== 0) - Number(a.unplayed_count !== 0))
+  for (const season of ordered) {
+    const rows = await localSeasonEpisodes<QueueEpisode>(season.item_id, undefined, isCurrent, server)
+    if (!isCurrent() || seq !== loadSeq) return
+    const episode =
+      rows.find(ep => !ep.played && (ep.played_percentage ?? ep.percent ?? 0) > 0) ??
+      rows.find(ep => !ep.played) ??
+      rows[0]
+    if (!episode) continue
+    await router.replace({ path: '/media-library/play', query: { item: episode.item_id, server } })
+    return
+  }
+  throw new Error('No playable episode')
+}
+
 /** 在新条目替换详情前结算上一集，随后获取本集和同季队列。 */
 async function loadPlaybackPage() {
   const seq = ++loadSeq
   const queueRequest = ++queueSeq
   // 必须在替换详情之前用上一集的条目与播放会话一起结算断点。
   teardownVideo()
+  activeServer.value = route.query.server === undefined ? LOCAL_SERVER : String(route.query.server || '') || undefined
   detail.value = undefined
+  webCompatible.value = false
+  webTranscoding.value = false
+  playbackMode = 'auto'
   queueEpisodes.value = []
   currentTime.value = 0
   duration.value = 0
@@ -695,9 +812,14 @@ async function loadPlaybackPage() {
   try {
     const item = await api.get<PlayDetail>('mediaserver/detail', {
       ...playbackRequest,
-      params: { server: LOCAL_SERVER, itemid: itemId },
+      params: { server: activeServer.value, itemid: itemId },
     })
     if (seq !== loadSeq) return
+    activeServer.value = item.server || activeServer.value
+    if (item.item_type === 'Series' || item.item_type === 'Season') {
+      await openSeriesEpisode(item, seq, () => queueRequest === queueSeq)
+      return
+    }
     detail.value = item
     const requestedSource = String(route.query.source || '')
     const matched = item.media_sources?.find(s => s.id === requestedSource)
@@ -716,6 +838,7 @@ async function loadPlaybackPage() {
         seasonId,
         route.query.library ? String(route.query.library) : undefined,
         current,
+        activeServer.value,
       )
         .then(rows => {
           if (current()) queueEpisodes.value = rows
@@ -782,6 +905,7 @@ function handleLoadedMetadata() {
   void el.play().catch(error => {
     if (seq !== loadSeq) return
     if (error?.name === 'NotSupportedError') {
+      if (tryCompatible()) return
       failStream(t('localLibrary.unsupported'))
       return
     }
@@ -862,7 +986,15 @@ function handleEnded() {
   if (!manifest.value) return
   finishWaiting()
   isPlaying.value = false
+  closeControl?.()
+  closeControl = undefined
   reportProgress('stopped')
+  if (manifest.value?.playback_lease) {
+    hlsPlayer?.destroy()
+    hlsPlayer = undefined
+    videoRef.value?.removeAttribute('src')
+    videoRef.value?.load()
+  }
   hudVisible.value = true
   if (nextEpisode.value && !upNextDismissed.value) {
     upNextVisible.value = true
@@ -870,11 +1002,29 @@ function handleEnded() {
   }
 }
 
-/** 在媒体无法解码时展示切换版本提示。 */
+/** 自动模式只在原画解码失败时切换一次，保留用户的手动原画选择和服务端停播决定。 */
+function tryCompatible(): boolean {
+  if (playbackMode !== 'auto' || !canSwitchCompatible.value) return false
+  switchCompatible()
+  return true
+}
+
+/** 本地库重新申请对应版本的租约，外部服务器沿用当前原画编号。 */
+function switchCompatible() {
+  if (compatibleHlsSource.value) selectSourceVersion(compatibleHlsSource.value.id)
+  else if (webCompatible.value) selectSourceVersion(selectedSourceId.value, true)
+}
+
+/** 网络错误交给用户重试，播放器明确报告格式或解码错误时才尝试兼容流。 */
 function handleVideoError() {
   if (!manifest.value) return
-  const network = videoRef.value?.error?.code === MediaError.MEDIA_ERR_NETWORK
-  failStream(network ? t('localLibrary.player.streamUnavailable') : t('localLibrary.unsupported'))
+  const code = videoRef.value?.error?.code
+  if (!code || code === MediaError.MEDIA_ERR_ABORTED) return
+  if ((code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) && tryCompatible())
+    return
+  failStream(
+    code === MediaError.MEDIA_ERR_NETWORK ? t('localLibrary.player.streamUnavailable') : t('localLibrary.unsupported'),
+  )
 }
 
 /** 在开始播放时短暂展示当前版本规格。 */
@@ -974,16 +1124,19 @@ function onVolumeInput(event: Event) {
 }
 
 /** 切换版本前记录原会话并保留播放位置。 */
-function selectSourceVersion(sourceId: string) {
-  if (!detail.value || sourceId === selectedSourceId.value) {
+function selectSourceVersion(sourceId: string, transcode = false) {
+  if (!detail.value || (sourceId === selectedSourceId.value && transcode === webTranscoding.value)) {
     activePopover.value = 'none'
     return
   }
-  const resumeAt = currentTime.value
+  const resumeAt = pendingSeekSeconds ?? (videoRef.value?.currentTime || currentTime.value || null)
+  const seq = ++loadSeq
   teardownVideo()
+  playbackMode = transcode ? 'compatible' : 'original'
+  webCompatible.value = false
+  webTranscoding.value = false
   selectedSourceId.value = sourceId
   activePopover.value = 'none'
-  const seq = ++loadSeq
   void loadStreamForSource(detail.value.item_id, sourceId, seq, resumeAt)
 }
 
@@ -1047,12 +1200,13 @@ function cycleSubtitleTrack() {
   bumpHud()
 }
 
-/** 保留分库选择并由路由触发下一次独立播放。 */
+/** 保留来源和分库选择，由路由触发下一次独立播放。 */
 function switchEpisode(ep: QueueEpisode) {
   clearUpNextCountdown()
   upNextVisible.value = false
   activeDrawer.value = 'none'
   const query: Record<string, string> = { item: ep.item_id }
+  if (activeServer.value && activeServer.value !== LOCAL_SERVER) query.server = activeServer.value
   if (route.query.library) query.library = String(route.query.library)
   void router.replace({ path: '/media-library/play', query })
 }
@@ -1246,14 +1400,28 @@ function supportsStandardPip(el: HTMLVideoElement | null): boolean {
   )
 }
 
-/** 判断 Safari / WebKit 是否支持原生 presentationMode 画中画。 */
+/** 判断 Safari / WebKit 是否暴露了原生 presentationMode 画中画接口。 */
 function supportsWebkitPip(el: WebkitVideoElement | null): boolean {
-  return Boolean(
-    el &&
-    typeof el.webkitSupportsPresentationMode === 'function' &&
-    typeof el.webkitSetPresentationMode === 'function' &&
-    el.webkitSupportsPresentationMode('picture-in-picture'),
-  )
+  // 没有媒体源或尚未完成元数据加载时 webkitSupportsPresentationMode 可能返回 false，
+  // 据此判断会让 iPhone 上的画中画按钮直接消失，因此只按接口是否存在决定。
+  return Boolean(el && typeof el.webkitSetPresentationMode === 'function')
+}
+
+/** iOS 主屏幕独立应用模式下 WebKit 禁用了画中画，用于给出更准确的提示。 */
+function isStandaloneWebApp(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false
+  if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true
+  return typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches
+}
+
+/** 等待 WebKit 展示模式切换到画中画，iOS 上生效是异步的。 */
+async function waitForWebkitPip(el: WebkitVideoElement, timeout = 2000): Promise<boolean> {
+  const deadline = Date.now() + timeout
+  while (Date.now() < deadline) {
+    if (el.webkitPresentationMode === 'picture-in-picture') return true
+    await new Promise(resolve => setTimeout(resolve, 120))
+  }
+  return el.webkitPresentationMode === 'picture-in-picture'
 }
 
 /** 按当前浏览器与媒体元素实际能力同步画中画及全屏按钮可用状态。 */
@@ -1321,6 +1489,11 @@ async function togglePip() {
   bumpHud()
   const el = videoRef.value as WebkitVideoElement | null
   if (!el || typeof document === 'undefined') return
+  const unavailable = () =>
+    showSeekToast(
+      t(isStandaloneWebApp() ? 'localLibrary.player.pipStandaloneHint' : 'localLibrary.player.pipUnavailable'),
+      'center',
+    )
   try {
     if (document.pictureInPictureElement) {
       await document.exitPictureInPicture()
@@ -1334,17 +1507,20 @@ async function togglePip() {
       showSeekToast(t('localLibrary.player.pipWaitMetadata'), 'center')
       return
     }
+    // iPhone Safari 会拒绝标准接口，而 await 之后再调用备选接口已失去用户手势，
+    // 因此优先在本次点击的同步流程里调用 WebKit 展示模式。
+    if (supportsWebkitPip(el) && typeof el.webkitSetPresentationMode === 'function') {
+      if (el.paused) void el.play()
+      el.webkitSetPresentationMode('picture-in-picture')
+      if (await waitForWebkitPip(el)) return
+    }
     if (supportsStandardPip(el)) {
       await el.requestPictureInPicture()
       return
     }
-    if (supportsWebkitPip(el)) {
-      el.webkitSetPresentationMode?.('picture-in-picture')
-      return
-    }
-    showSeekToast(t('localLibrary.player.pipUnavailable'), 'center')
+    unavailable()
   } catch {
-    showSeekToast(t('localLibrary.player.pipUnavailable'), 'center')
+    unavailable()
   }
 }
 
@@ -1358,15 +1534,23 @@ function handleWebkitPresentationModeChange() {
   }
 }
 
-/** 退出前保存进度并返回本地条目。 */
+/** 退出前保存进度，返回进入前的页面；没有可返回的站内历史时替换当前记录，避免手势后退又回到播放页。 */
 function closePlayerWindow() {
-  reportProgress('stopped')
+  teardownVideo()
   if (typeof window !== 'undefined' && window.opener) {
     window.close()
     return
   }
+  if (typeof window !== 'undefined' && window.history.state?.back) {
+    router.back()
+    return
+  }
+  if (activeServer.value !== LOCAL_SERVER) {
+    void router.replace('/')
+    return
+  }
   if (detail.value) {
-    void router.push({
+    void router.replace({
       path: '/media-library/local',
       query: {
         ...(route.query.library ? { library: String(route.query.library) } : {}),
@@ -1374,7 +1558,7 @@ function closePlayerWindow() {
       },
     })
   } else {
-    void router.push('/media-library/local')
+    void router.replace('/media-library/local')
   }
 }
 
@@ -1495,7 +1679,7 @@ function handlePageHide(event: PageTransitionEvent) {
 }
 
 watch(
-  () => [route.query.item, route.query.source],
+  () => [route.query.item, route.query.source, route.query.server],
   () => {
     if (route.path !== '/media-library/play') return
     void loadPlaybackPage()
@@ -1504,6 +1688,8 @@ watch(
 )
 
 onMounted(() => {
+  // 同标签页进入全屏影院播放时释放背景音乐会话，避免退出视频返回主布局后自动续播旧曲目。
+  closeGlobalAudioPlayer()
   updateMediaCapabilities()
   if (typeof document !== 'undefined') {
     document.addEventListener('fullscreenchange', handleFullscreenChange)
@@ -1637,13 +1823,22 @@ onBeforeUnmount(() => {
         <div class="cinema-error-card__text mb-4">{{ errorMsg }}</div>
         <div class="d-flex align-center justify-center gap-3 flex-wrap">
           <VBtn
-            v-if="compatibleHlsSource"
+            v-if="canSwitchCompatible"
             color="primary"
             rounded="pill"
             prepend-icon="mdi-swap-horizontal"
-            @click="selectSourceVersion(compatibleHlsSource.id)"
+            @click="switchCompatible"
           >
             {{ t('localLibrary.player.switchCompatible') }}
+          </VBtn>
+          <VBtn
+            v-else-if="originalSourceId !== undefined"
+            color="primary"
+            rounded="pill"
+            prepend-icon="mdi-swap-horizontal"
+            @click="selectSourceVersion(originalSourceId)"
+          >
+            {{ t('localLibrary.player.directPlay') }}
           </VBtn>
           <VBtn variant="tonal" color="white" rounded="pill" prepend-icon="mdi-refresh" @click="retryPlayback">
             {{ t('common.retry') }}
@@ -1660,8 +1855,8 @@ onBeforeUnmount(() => {
       <div v-if="upNextVisible && nextEpisode && activePopover === 'none'" class="cinema-upnext">
         <div class="cinema-upnext__thumb">
           <img
-            v-if="localResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
-            :src="localResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
+            v-if="playbackResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
+            :src="playbackResource(nextEpisode.thumb || nextEpisode.backdrop || detail?.backdrop || detail?.poster)"
             :alt="nextEpisode.title"
           />
           <MediaArtworkPlaceholder v-else kind="episode" orientation="landscape" compact />
@@ -1759,17 +1954,6 @@ onBeforeUnmount(() => {
       @pointerleave="handleControlBarPointerLeave"
     >
       <button
-        v-if="prevEpisode"
-        type="button"
-        class="cinema-center-btn cinema-tip-trigger"
-        :data-tooltip="t('localLibrary.prevEpisode')"
-        :aria-label="t('localLibrary.prevEpisode')"
-        @click="switchEpisode(prevEpisode)"
-      >
-        <VIcon icon="mdi-skip-previous" size="26" />
-      </button>
-
-      <button
         type="button"
         class="cinema-center-btn cinema-tip-trigger"
         :data-tooltip="t('localLibrary.player.rewind10')"
@@ -1797,17 +1981,6 @@ onBeforeUnmount(() => {
         @click="seekBy(10)"
       >
         <VIcon icon="mdi-fast-forward-10" size="26" />
-      </button>
-
-      <button
-        v-if="nextEpisode"
-        type="button"
-        class="cinema-center-btn cinema-tip-trigger"
-        :data-tooltip="t('localLibrary.nextEpisode')"
-        :aria-label="t('localLibrary.nextEpisode')"
-        @click="switchEpisode(nextEpisode)"
-      >
-        <VIcon icon="mdi-skip-next" size="26" />
       </button>
     </div>
 
@@ -1926,18 +2099,17 @@ onBeforeUnmount(() => {
 
         <div class="cinema-controls-group cinema-controls-group--actions">
           <!-- 版本选择弹出菜单 -->
-          <div v-if="sources.length > 1" class="cinema-popover-anchor">
+          <div v-if="sources.length > 1 || webCompatible" class="cinema-popover-anchor">
             <button
               type="button"
-              class="cinema-pill-btn cinema-tip-trigger"
+              class="cinema-icon-btn cinema-tip-trigger"
               :class="{ 'is-active': activePopover === 'version' }"
               :data-tooltip="activePopover === 'version' ? undefined : t('localLibrary.player.version')"
               :aria-label="t('localLibrary.player.version')"
               :aria-expanded="activePopover === 'version'"
               @click="togglePopover('version')"
             >
-              <VIcon icon="mdi-layers-outline" size="17" />
-              <span>{{ t('localLibrary.player.version') }}</span>
+              <VIcon icon="mdi-layers-outline" size="20" />
             </button>
 
             <div v-if="activePopover === 'version'" class="cinema-popover" @click.stop>
@@ -1947,11 +2119,21 @@ onBeforeUnmount(() => {
                 :key="src.id"
                 type="button"
                 class="cinema-popover__item"
-                :class="{ 'is-selected': src.id === selectedSourceId }"
+                :class="{ 'is-selected': !webTranscoding && src.id === selectedSourceId }"
                 @click="selectSourceVersion(src.id)"
               >
                 <span class="cinema-source-label">{{ src.title }}</span>
-                <VIcon v-if="src.id === selectedSourceId" icon="mdi-check" size="16" />
+                <VIcon v-if="!webTranscoding && src.id === selectedSourceId" icon="mdi-check" size="16" />
+              </button>
+              <button
+                v-if="webCompatible"
+                type="button"
+                class="cinema-popover__item"
+                :class="{ 'is-selected': webTranscoding }"
+                @click="switchCompatible"
+              >
+                <span class="cinema-source-label">{{ t('localLibrary.player.hlsTranscode') }}</span>
+                <VIcon v-if="webTranscoding" icon="mdi-check" size="16" />
               </button>
             </div>
           </div>
@@ -1960,15 +2142,14 @@ onBeforeUnmount(() => {
           <div v-if="htmlAudioTracks.length > 1" class="cinema-popover-anchor">
             <button
               type="button"
-              class="cinema-pill-btn cinema-tip-trigger"
+              class="cinema-icon-btn cinema-tip-trigger"
               :class="{ 'is-active': activePopover === 'audio' }"
               :data-tooltip="activePopover === 'audio' ? undefined : t('localLibrary.player.audio')"
               :aria-label="t('localLibrary.player.audio')"
               :aria-expanded="activePopover === 'audio'"
               @click="togglePopover('audio')"
             >
-              <VIcon icon="mdi-waveform" size="17" />
-              <span>{{ t('localLibrary.player.audio') }}</span>
+              <VIcon icon="mdi-waveform" size="20" />
             </button>
 
             <div v-if="activePopover === 'audio'" class="cinema-popover" @click.stop>
@@ -1991,15 +2172,14 @@ onBeforeUnmount(() => {
           <div class="cinema-popover-anchor">
             <button
               type="button"
-              class="cinema-pill-btn cinema-tip-trigger"
+              class="cinema-icon-btn cinema-tip-trigger"
               :class="{ 'is-active': activePopover === 'subtitle' || activeSubtitleId !== 'off' }"
               :data-tooltip="activePopover === 'subtitle' ? undefined : t('localLibrary.player.subtitles')"
               :aria-label="t('localLibrary.player.subtitles')"
               :aria-expanded="activePopover === 'subtitle'"
               @click="togglePopover('subtitle')"
             >
-              <VIcon icon="mdi-subtitles-outline" size="18" />
-              <span>{{ t('localLibrary.player.subtitles') }}</span>
+              <VIcon icon="mdi-subtitles-outline" size="20" />
             </button>
 
             <div v-if="activePopover === 'subtitle'" class="cinema-popover cinema-popover--wide" @click.stop>
@@ -2069,7 +2249,7 @@ onBeforeUnmount(() => {
           <div class="cinema-popover-anchor">
             <button
               type="button"
-              class="cinema-pill-btn cinema-tip-trigger num"
+              class="cinema-icon-btn cinema-tip-trigger"
               :class="{ 'is-active': activePopover === 'speed' || playbackRate !== 1 }"
               :data-tooltip="
                 activePopover === 'speed' ? undefined : `${t('localLibrary.player.speed')} (${playbackRate}×)`
@@ -2078,7 +2258,7 @@ onBeforeUnmount(() => {
               :aria-expanded="activePopover === 'speed'"
               @click="togglePopover('speed')"
             >
-              <span>{{ playbackRate === 1 ? t('localLibrary.player.speed') : `${playbackRate}×` }}</span>
+              <VIcon icon="mdi-play-speed" size="20" />
             </button>
 
             <div v-if="activePopover === 'speed'" class="cinema-popover" @click.stop>
@@ -2100,17 +2280,14 @@ onBeforeUnmount(() => {
           <!-- 画面比例切换 -->
           <button
             type="button"
-            class="cinema-pill-btn cinema-tip-trigger"
+            class="cinema-icon-btn cinema-tip-trigger"
             :class="{ 'is-active': aspectCover, 'cinema-tip-trigger--end': !isPipSupported && !isFullscreenSupported }"
             :data-tooltip="aspectCover ? t('localLibrary.player.aspectContain') : t('localLibrary.player.aspectCover')"
             :aria-label="aspectCover ? t('localLibrary.player.aspectContain') : t('localLibrary.player.aspectCover')"
             :aria-pressed="aspectCover"
             @click="toggleAspectCover"
           >
-            <VIcon :icon="aspectCover ? 'mdi-fit-to-screen' : 'mdi-aspect-ratio'" size="18" />
-            <span>{{
-              aspectCover ? t('localLibrary.player.aspectCoverShort') : t('localLibrary.player.aspectContainShort')
-            }}</span>
+            <VIcon :icon="aspectCover ? 'mdi-fit-to-screen' : 'mdi-aspect-ratio'" size="20" />
           </button>
 
           <!-- 画中画 -->
@@ -2168,8 +2345,8 @@ onBeforeUnmount(() => {
           >
             <div class="cinema-queue-row__thumb">
               <img
-                v-if="localResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
-                :src="localResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
+                v-if="playbackResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
+                :src="playbackResource(ep.thumb || ep.backdrop || detail?.backdrop || detail?.poster)"
                 :alt="ep.title"
               />
               <MediaArtworkPlaceholder v-else kind="episode" orientation="landscape" compact />
@@ -2868,35 +3045,11 @@ onBeforeUnmount(() => {
     color 140ms ease;
 }
 
-.cinema-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  block-size: 34px;
-  padding-inline: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--mp-on-media);
-  font-size: var(--mp-text-caption);
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease;
-}
-
-.cinema-icon-btn:hover,
-.cinema-pill-btn:hover {
+.cinema-icon-btn:hover {
   background: rgba(255, 255, 255, 0.16);
 }
 
-.cinema-icon-btn.is-active,
-.cinema-pill-btn.is-active {
+.cinema-icon-btn.is-active {
   background: rgba(var(--v-theme-primary), 0.32);
   border-color: rgba(var(--v-theme-primary), 0.6);
 }
@@ -3418,13 +3571,6 @@ onBeforeUnmount(() => {
   .cinema-controls-group--actions {
     inline-size: 100%;
     justify-content: flex-end;
-  }
-
-  .cinema-pill-btn {
-    block-size: 32px;
-    padding-inline: 8px;
-    gap: 4px;
-    font-size: var(--mp-text-micro);
   }
 
   .cinema-center-controls {

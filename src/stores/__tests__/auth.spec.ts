@@ -1,3 +1,4 @@
+import { getMediaSourceCatalog, isMediaSourceCatalogLoaded, setMediaSourceCatalog } from '@/utils/mediaId'
 import { useAuthStore } from '@/stores/auth'
 import { usePluginSidebarNavStore } from '@/stores/pluginSidebarNav'
 import { useUserStore } from '@/stores/user'
@@ -5,6 +6,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { BROWSER_PUSH_REVOKE_WARNING_EVENT, claimBrowserPushOwner } from '@/utils/browserPush'
+import { closeGlobalAudioPlayer, playGlobalAudioTrack, useGlobalAudioPlayer } from '@/composables/useGlobalAudioPlayer'
 
 describe('auth store', () => {
   beforeEach(() => {
@@ -12,6 +14,7 @@ describe('auth store', () => {
   })
 
   afterEach(() => {
+    closeGlobalAudioPlayer()
     delete window.MoviePilotNative
     vi.unstubAllGlobals()
   })
@@ -41,13 +44,32 @@ describe('auth store', () => {
     expect(authStore.getToken).toBeNull()
   })
 
+  it('凭证变化时清除已加载的来源，同一凭证保持目录可用', () => {
+    const auth = useAuthStore()
+    const sources = [{ name: 'TMDB', media_source: 'themoviedb', media_types: ['电影'] }]
+    auth.setToken('first')
+    setMediaSourceCatalog(sources)
+    auth.setToken('first')
+    expect(isMediaSourceCatalogLoaded().value).toBe(true)
+    expect(getMediaSourceCatalog().value).toEqual(sources)
+    auth.setToken('second')
+    expect(isMediaSourceCatalogLoaded().value).toBe(false)
+    expect(getMediaSourceCatalog().value).toEqual([])
+    setMediaSourceCatalog(sources)
+    auth.clearToken()
+    expect(getMediaSourceCatalog().value).toEqual([])
+  })
+
   it.each(['logout', 'resetSession'] as const)('%s 清理全部账号会话状态', action => {
     const authStore = useAuthStore()
     const pluginNavStore = usePluginSidebarNavStore()
     const userStore = useUserStore()
+    const audioPlayer = useGlobalAudioPlayer()
     const pendingRequest = Promise.resolve()
 
     authStore.login({ token: 'test-token', remember: true })
+    playGlobalAudioTrack({ item_id: 'song-1', title: '测试歌曲' })
+    expect(audioPlayer.isActive.value).toBe(true)
     authStore.setOriginalPath('/plugins')
     userStore.loginUser({
       avatar: '/avatar.png',
@@ -75,6 +97,8 @@ describe('auth store', () => {
     authStore[action]()
 
     expect(authStore.token).toBeNull()
+    expect(audioPlayer.isActive.value).toBe(false)
+    expect(audioPlayer.queue.value).toEqual([])
     expect(authStore.originalPath).toBeNull()
     expect(authStore.remember).toBe(true)
     expect(pluginNavStore.items).toEqual([])
