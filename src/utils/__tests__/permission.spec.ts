@@ -3,7 +3,9 @@ import {
   buildDefaultFeaturePermissions,
   buildPluginPermissionFeatureKey,
   buildUserPermissionContext,
+  canLoadMediaSources,
   DEFAULT_PERMISSIONS,
+  sessionPermissions,
   filterItemsByPermission,
   filterMenusByPermission,
   hasAllPermissions,
@@ -16,6 +18,27 @@ import {
   USER_PERMISSION_FEATURES,
 } from '@/utils/permission'
 import { describe, expect, it } from 'vitest'
+
+describe('permission utilities', () => {
+  it('区分旧接口缺失字段与已返回的空授权，媒体来源按服务端任一分类判断', () => {
+    expect(sessionPermissions()).toEqual(DEFAULT_PERMISSIONS)
+    expect(canLoadMediaSources(false, sessionPermissions({}))).toBe(false)
+    expect(canLoadMediaSources(true, sessionPermissions({}))).toBe(true)
+    expect(canLoadMediaSources(false, sessionPermissions({ agent: true }))).toBe(false)
+    for (const role of ['search', 'manage', 'subscribe', 'discovery']) {
+      expect(canLoadMediaSources(false, sessionPermissions({ [role]: true }))).toBe(true)
+    }
+    expect(
+      canLoadMediaSources(false, sessionPermissions({ search: true, features: { 'search.resource': false } })),
+    ).toBe(false)
+    expect(
+      canLoadMediaSources(
+        false,
+        sessionPermissions({ subscribe: true, search: true, features: { 'search.resource': false } }),
+      ),
+    ).toBe(true)
+  })
+})
 
 describe('dashboard permission category', () => {
   it('keeps dashboard disabled by default with safe feature defaults', () => {

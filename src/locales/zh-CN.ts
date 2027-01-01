@@ -5041,6 +5041,8 @@ export default {
         dashboard: '仪表盘',
         dashboardDesc: '查看媒体概览、系统资源与运行状态',
         agent: '智能助手',
+        library: '媒体库',
+        libraryDesc: '浏览媒体库、收藏和播放媒体',
         agentDesc: '助手对话入口与使用权限',
         categoryTitle: '权限分类',
         categoryHint: '先启用权限分类，再选择该分类下允许访问的具体功能',
