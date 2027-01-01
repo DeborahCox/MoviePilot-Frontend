@@ -16,6 +16,7 @@ import {
   normalizeUserPermissions,
   PERMISSION_FEATURE,
   USER_PERMISSION_FEATURES,
+  type UserPermissionFeatureMap,
 } from '@/utils/permission'
 import { describe, expect, it } from 'vitest'
 
@@ -37,6 +38,24 @@ describe('permission utilities', () => {
         sessionPermissions({ subscribe: true, search: true, features: { 'search.resource': false } }),
       ),
     ).toBe(true)
+  })
+
+  it('normalizes legacy permissions and filters invalid feature values', () => {
+    const normalized = normalizeUserPermissions({
+      discovery: false,
+      features: {
+        enabled: true,
+        invalid: 'yes',
+      } as unknown as UserPermissionFeatureMap,
+    })
+
+    expect(normalized).toEqual({
+      ...DEFAULT_PERMISSIONS,
+      discovery: false,
+      features: { ...DEFAULT_PERMISSIONS.features, enabled: true },
+    })
+    expect(normalized.features).not.toHaveProperty('invalid')
+    expect(normalizeUserPermissions(null)).toEqual(DEFAULT_PERMISSIONS)
   })
 })
 
