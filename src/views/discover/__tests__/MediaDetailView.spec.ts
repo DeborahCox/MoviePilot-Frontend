@@ -42,6 +42,7 @@ import { useGlobalOfflineStatus } from '@/composables/useOfflineStatus'
 import { clearContentBackdrop, contentBackdropKind, contentBackdropUrl } from '@/composables/useContentBackdrop'
 import { getSharedData, invalidateSharedData } from '@/utils/sharedDataCache'
 import { NativeLayoutAdapter } from '@/native/layout'
+import { DEFAULT_PERMISSIONS } from '@/utils/permission'
 import { defineComponent, h, type PropType } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -150,7 +151,7 @@ interface RenderDetailOptions {
   movieSubscribe?: Partial<Subscribe>
   notExists?: NotExistMediaInfo[]
   notExistsStatus?: number
-  permissions?: Record<string, boolean>
+  permissions?: Record<string, unknown>
   selectedSites?: number[]
   setupHandlers?: () => void
   sites?: Site[]
@@ -733,6 +734,52 @@ describe('MediaDetailView detail and actions', () => {
     await waitFor(() => expect(mocks.routerPush).toHaveBeenCalledOnce())
     expect(mocks.openSharedDialog).not.toHaveBeenCalled()
   })
+
+  it.each([
+    ['电影', 'movieSiteListUrl' as const, createMediaInfo({ title: '权限拒绝电影', tmdb_id: 8701, type: '电影' })],
+    ['电视剧', 'tvSiteListUrl' as const, createMediaInfo({ title: '权限拒绝剧集', tmdb_id: 8702, type: '电视剧' })],
+  ])(
+    'does not query %s site media list or open site selection without manage.site feature',
+    async (type, urlKey, media) => {
+      const site = createSubscribeSite({ id: 93, is_active: true, name: '受限站点' })
+      const requestedPaths: string[] = []
+      const recordRequest = ({ request }: { request: Request }) => {
+        requestedPaths.push(new URL(request.url).pathname)
+      }
+      server.events.on('request:start', recordRequest)
+      try {
+        await renderDetail({
+          media: type === '电视剧' ? { ...media, season: 1 } : media,
+          permissions: {
+            discovery: true,
+            manage: true,
+            search: true,
+            subscribe: true,
+            features: { ...DEFAULT_PERMISSIONS.features, 'manage.site': false },
+          },
+          selectedSites: [93],
+          sites: [site],
+          type,
+        })
+
+        await fireEvent.click(await screen.findByRole('button', { name: /搜索字幕/ }))
+
+        await waitFor(() => expect(mocks.routerPush).toHaveBeenCalledOnce())
+        expect(mocks.routerPush).toHaveBeenCalledWith(
+          expect.objectContaining({
+            path: '/resource',
+            query: expect.objectContaining({ result_type: 'subtitle' }),
+          }),
+        )
+        expect(mocks.openSharedDialog).not.toHaveBeenCalled()
+        const siteListPath = new URL(urlKey === 'movieSiteListUrl' ? movieSiteListUrl : tvSiteListUrl).pathname
+        expect(requestedPaths).not.toContain(siteListPath)
+        // 已知缺口：querySelectedSites() 没有 MANAGE_SITE 守卫，仍会请求 IndexerSites，因此这里只断言站点目录与选站弹窗被拒绝。
+      } finally {
+        server.events.removeListener('request:start', recordRequest)
+      }
+    },
+  )
 
   it('opens site selection with an empty selection when the setting has no value', async () => {
     const site = createSubscribeSite({ id: 92, is_active: true, name: '空设置站点' })

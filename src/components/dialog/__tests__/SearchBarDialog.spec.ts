@@ -51,6 +51,7 @@ async function renderSearchBar(
   overrides: {
     musicEnabled?: boolean
     managePermission?: boolean
+    manageSitePermission?: boolean
     searchPermission?: boolean
     searchSource?: string
     subscribePermission?: boolean
@@ -73,6 +74,10 @@ async function renderSearchBar(
           manage: overrides.managePermission ?? false,
           search: overrides.searchPermission ?? false,
           subscribe: overrides.subscribePermission ?? false,
+          features: {
+            ...DEFAULT_PERMISSIONS.features,
+            'manage.site': overrides.manageSitePermission ?? true,
+          },
         },
         userName: 'tester',
         superUser: overrides.superUser ?? false,
@@ -696,6 +701,84 @@ describe('SearchBarDialog media source selection', () => {
         title: '刘德华',
         type: 'person',
       })
+    })
+  })
+
+  it('无 manage.site 功能权限时 Web 选站入口不加载站点目录', async () => {
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({
+      managePermission: true,
+      manageSitePermission: false,
+      searchPermission: true,
+    })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+    await user.type(input, '周杰伦')
+
+    const selectors = [
+      within(getSearchItem('在站点中搜索种子资源')).getByRole('button', { name: '选择站点' }),
+      within(getSearchItem('在站点中搜索音乐资源')).getByRole('button', { name: '选择站点' }),
+    ]
+    for (const selector of selectors) {
+      await user.click(selector)
+      expect(screen.queryByPlaceholderText('输入站点名称筛选...')).not.toBeInTheDocument()
+    }
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('无 manage.site 功能权限时原生面板选站入口不加载站点且直接搜索仍可用', async () => {
+    const dialog = ref<InstanceType<typeof SearchBarDialog>>()
+    const host = defineComponent({
+      inheritAttrs: false,
+      setup: () => () => h(SearchBarDialog, { ref: dialog, modelValue: false }),
+    })
+    const { router } = await renderSearchBar(
+      { managePermission: true, manageSitePermission: false, searchPermission: true },
+      host,
+    )
+    const panel = () => dialog.value!.nativePanel()
+    panel().onQuery?.('演示关键词')
+    const resource = (type: string) => panel().sections[0].items.find(item => item.id === `resource-${type}`)!
+
+    await resource('torrent')
+      .children!.find(item => item.id === 'sites-torrent')!
+      .invoke?.()
+    await resource('music')
+      .children!.find(item => item.id === 'sites-music')!
+      .invoke?.()
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(document.querySelector('.mp-site-panel__grid')).toBeNull()
+
+    const page = () => dialog.value!.nativeSearchPage()
+    page().onQuery?.('演示关键词')
+    const categories = () => page().sections.find(section => section.id === 'resources')!.items
+    for (const type of ['torrent', 'music', 'subtitle']) {
+      const item = categories().find(entry => entry.id === `resource-${type}`)!
+      await item.invoke?.()
+      expect(item.children!.filter(child => child.id.startsWith('native-sites-select-'))).toEqual([])
+      expect(item.children!.find(child => child.primary)!.enabled).toBe(false)
+      await item.children!.find(child => child.id === `native-sites-load-${type}`)!.invoke?.()
+    }
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(
+      categories()
+        .find(entry => entry.id === 'resource-torrent')!
+        .children!.find(child => child.primary)!.enabled,
+    ).toBe(false)
+
+    // 原生面板中的直接搜索不依赖站点管理权限，仍可跳转到资源页。
+    await categories()
+      .find(entry => entry.id === 'resource-music')!
+      .children!.find(child => child.primary)!
+      .invoke?.()
+    await waitFor(() => expect(router.currentRoute.value.path).toBe('/resource'))
+    expect(router.currentRoute.value.query).toMatchObject({
+      keyword: '演示关键词',
+      result_type: 'torrent',
+      type: '音乐',
     })
   })
 

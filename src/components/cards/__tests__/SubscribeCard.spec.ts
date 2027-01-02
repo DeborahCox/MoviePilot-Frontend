@@ -1293,6 +1293,30 @@ describe('SubscribeCard completed history mode', () => {
     expect(mocks.openSharedDialog).not.toHaveBeenCalled()
     expect(media.page_open).toBe(true)
   })
+
+  it('registers history and active cards with distinct native menu keys', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container, media, rerender } = await renderCard(historyMedia, { isHistory: true })
+    const root = container.querySelector('.subscribe-card')!
+
+    const historyMenu = readNativeCardMenu(root)!
+    expect(historyMenu.items.map(item => item.title)).toContain('订阅活动')
+    const historyTarget = nativeCardMenus.targetFor(root)!
+    expect(nativeCardMenus.titleFor(historyTarget.ownerId)).toBe(media.name)
+    const historyPresentationId = historyMenu.presentationId
+
+    await rerender({ media, isHistory: false })
+    const activeRoot = container.querySelector('.subscribe-card')!
+    expect(activeRoot).not.toBe(root)
+    const activeMenu = readNativeCardMenu(activeRoot)!
+    expect(activeMenu.items.map(item => item.title)).not.toContain('删除记录')
+    const activeTarget = nativeCardMenus.targetFor(activeRoot)!
+    expect(activeTarget.ownerId).not.toBe(historyTarget.ownerId)
+    expect(nativeCardMenus.titleFor(historyTarget.ownerId)).toBeUndefined()
+    expect(nativeCardMenus.titleFor(activeTarget.ownerId)).toBe(media.name)
+    expect(nativeCardMenus.menus.isCurrent(historyPresentationId)).toBe(false)
+  })
 })
 
 describe('SubscribeCard compact execution vocabulary', () => {

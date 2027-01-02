@@ -265,6 +265,85 @@ describe('split settings domain views', () => {
     expect(screen.getByRole('heading', { name: '本地媒体库' })).toBeInTheDocument()
   })
 
+  it('AccountSettingServices 添加下载器与媒体服务器时生成 allowed_users 并随保存提交', async () => {
+    const user = userEvent.setup()
+    setupDefaultApi()
+    const defaultGet = mocks.apiGet.getMockImplementation()!
+    mocks.apiGet.mockImplementation((url: string) => {
+      if (url === 'system/setting/Downloaders') {
+        return Promise.resolve({
+          value: [
+            {
+              name: '既有下载器',
+              type: 'qbittorrent',
+              default: false,
+              enabled: false,
+              config: {},
+              allowed_users: ['bob'],
+            },
+          ],
+        })
+      }
+      if (url === 'system/setting/MediaServers') {
+        return Promise.resolve({
+          value: [
+            {
+              name: '既有服务器',
+              type: 'emby',
+              enabled: false,
+              config: {},
+              allowed_users: ['alice'],
+            },
+          ],
+        })
+      }
+      return defaultGet(url)
+    })
+
+    await renderWithProviders(AccountSettingServices, {
+      global: { stubs: globalTestStubs },
+    })
+    await screen.findByText('既有下载器')
+    expect(screen.getByText('既有服务器')).toBeInTheDocument()
+
+    await user.click(getSectionCard('下载器').getByRole('button', { name: '添加' }))
+    const downloaderCustomItems = await screen.findAllByText('自定义', { selector: '.v-list-item-title' })
+    await user.click(downloaderCustomItems.at(-1) as HTMLElement)
+    expect(await screen.findByText('下载器2')).toBeInTheDocument()
+
+    await user.click(getSectionCard('下载器').getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(mocks.apiPost).toHaveBeenCalledWith(
+        'system/setting/Downloaders',
+        expect.arrayContaining([
+          expect.objectContaining({ name: '既有下载器', allowed_users: ['bob'] }),
+          expect.objectContaining({ name: '下载器2', type: 'custom', enabled: false, allowed_users: [] }),
+        ]),
+        { feedback: 'silent' },
+      )
+    })
+    expect(mocks.toastSuccess).toHaveBeenCalledWith('下载器设置保存成功')
+
+    mocks.apiPost.mockClear()
+    await user.click(getSectionCard('媒体服务器').getByRole('button', { name: '添加' }))
+    const mediaServerCustomItems = await screen.findAllByText('自定义', { selector: '.v-list-item-title' })
+    await user.click(mediaServerCustomItems.at(-1) as HTMLElement)
+    expect(await screen.findByText('服务器2')).toBeInTheDocument()
+
+    await user.click(getSectionCard('媒体服务器').getByRole('button', { name: '保存' }))
+    await waitFor(() => {
+      expect(mocks.apiPost).toHaveBeenCalledWith(
+        'system/setting/MediaServers',
+        expect.arrayContaining([
+          expect.objectContaining({ name: '既有服务器', allowed_users: ['alice'] }),
+          expect.objectContaining({ name: '服务器2', type: 'custom', enabled: false, allowed_users: [] }),
+        ]),
+        { feedback: 'silent' },
+      )
+    })
+    expect(mocks.toastSuccess).toHaveBeenCalledWith('媒体服务器设置保存成功')
+  })
+
   it('AccountSettingAgent 启用后展示模型、语音与自动化区块，并按差量保存中心知识开关', async () => {
     const user = userEvent.setup()
     await renderWithProviders(AccountSettingAgent)
