@@ -972,9 +972,7 @@ describe('MediaDetailView detail and actions', () => {
         expect(params.get('server')).toBe('MoviePilot Local')
         return apiJson({ 1: { 1: 'local-ep-1' } })
       }),
-      tmdbSeasonEpisodesHandler(9309, 1, [
-        createTmdbEpisode({ episode_number: 1, name: '魔法石', season_number: 1 }),
-      ]),
+      tmdbSeasonEpisodesHandler(9309, 1, [createTmdbEpisode({ episode_number: 1, name: '魔法石', season_number: 1 })]),
     )
     await renderDetail({
       media,

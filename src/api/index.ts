@@ -109,7 +109,9 @@ function initializeClient(instance: AxiosInstance | DataApiClient) {
     if (
       method &&
       !['get', 'head', 'options'].includes(method) &&
-      /^(site(?:\/|$)|subscribe(?:\/|$)|mediaserver\/local-libraries(?:\/|$)|system\/(env|setting)(?:\/|$))/.test(path) &&
+      /^(site(?:\/|$)|subscribe(?:\/|$)|mediaserver\/local-libraries(?:\/|$)|system\/(env|setting)(?:\/|$))/.test(
+        path,
+      ) &&
       isApiResponse(response.data) &&
       response.data.success
     ) {
