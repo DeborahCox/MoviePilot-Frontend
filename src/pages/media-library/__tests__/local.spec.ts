@@ -15,6 +15,8 @@ import {
   mediaServerResource,
   localSourceChoices,
   refreshLocalLibraryVisibility,
+  resolveOptimalLocalSource,
+  videoCodecParameter,
 } from '@/utils/localLibrary'
 import { getNavMenus } from '@/router/i18n-menu'
 import Library from '@/pages/media-library/local.vue'
@@ -23,6 +25,7 @@ import LocalLibraryCard from '@/components/cards/LocalLibraryCard.vue'
 import PlayerPage from '@/pages/media-library/play.vue'
 import Settings from '@/views/setting/LocalLibrarySettings.vue'
 import { closeGlobalAudioPlayer } from '@/composables/useGlobalAudioPlayer'
+import { notifyLocalWatchChange } from '@/composables/useLocalWatchRefresh'
 
 const calls = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn() }))
 vi.mock('@/api', () => ({ default: calls }))
@@ -1264,7 +1267,7 @@ describe('本地媒体库', () => {
     expect(screen.getAllByText('149 分钟')).toHaveLength(1)
   })
 
-  it('剧集横向滚动列表移除独立分页栏，仅滚动到左右顶点且存在对应页时浮动显示翻页箭头', async () => {
+  it('剧集横向列表隐藏滚动条，提供左右翻页按钮先按可视区平滑滑动，抵边后再衔接后端上下页', async () => {
     calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
       if (url.endsWith('/library')) return [{ id: 'tv', name: '剧集' }]
       if (url.endsWith('/detail')) {
@@ -1308,31 +1311,42 @@ describe('本地媒体库', () => {
 
     const strip = container.querySelector('.ll-episode-strip') as HTMLElement
     Object.defineProperty(strip, 'scrollWidth', { configurable: true, value: 2000 })
-    Object.defineProperty(strip, 'clientWidth', { configurable: true, value: 400 })
+    Object.defineProperty(strip, 'clientWidth', { configurable: true, value: 560 })
+    const scrollTo = vi.fn(({ left }: ScrollToOptions) => {
+      strip.scrollLeft = left ?? 0
+    })
+    strip.scrollTo = scrollTo as typeof strip.scrollTo
     strip.scrollLeft = 0
     await fireEvent.scroll(strip)
-    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
 
-    strip.scrollLeft = 800
-    await fireEvent.scroll(strip)
+    // 处于第 1 页左起点时仅显示右侧按钮，点击先按可视区平滑向右滚动而不立刻请求下一页。
     expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
-
-    strip.scrollLeft = 1600
-    await fireEvent.scroll(strip)
     const nextBtn = await screen.findByRole('button', { name: '下一页' })
-    expect(screen.queryByRole('button', { name: '上一页' })).toBeNull()
-
     await fireEvent.click(nextBtn)
+    expect(scrollTo).toHaveBeenCalledWith({ behavior: 'smooth', left: 532, top: 0 })
+    expect(screen.getByText('第1集标题')).toBeTruthy()
+
+    // 位于中间区域时左右切换按钮同时可用，点击左侧平滑回滚。
+    await fireEvent.scroll(strip)
+    const prevBtn = await screen.findByRole('button', { name: '上一页' })
+    expect(screen.getByRole('button', { name: '下一页' })).toBeTruthy()
+    await fireEvent.click(prevBtn)
+    expect(scrollTo).toHaveBeenLastCalledWith({ behavior: 'smooth', left: 0, top: 0 })
+
+    // 滚动抵右边界后再次点击右侧按钮，无缝请求后端第 2 页。
+    strip.scrollLeft = 1440
+    await fireEvent.scroll(strip)
+    await fireEvent.click(await screen.findByRole('button', { name: '下一页' }))
     expect(await screen.findByText('第21集标题')).toBeTruthy()
+
+    // 进入第 2 页起点后左右按钮均可用（左侧衔接第 1 页，右侧可继续滑向本页尾部）。
     const nextStrip = container.querySelector('.ll-episode-strip') as HTMLElement
     Object.defineProperty(nextStrip, 'scrollWidth', { configurable: true, value: 2000 })
-    Object.defineProperty(nextStrip, 'clientWidth', { configurable: true, value: 400 })
+    Object.defineProperty(nextStrip, 'clientWidth', { configurable: true, value: 560 })
     nextStrip.scrollLeft = 0
     await fireEvent.scroll(nextStrip)
     expect(await screen.findByRole('button', { name: '上一页' })).toBeTruthy()
-    expect(screen.queryByRole('button', { name: '下一页' })).toBeNull()
+    expect(await screen.findByRole('button', { name: '下一页' })).toBeTruthy()
   })
 
   it('MKV 仅默认切到同一版本的自适应流，支持原画时保留直出', () => {
@@ -2168,5 +2182,371 @@ describe('本地媒体库', () => {
     expect(screen.queryByRole('button', { name: '标为未看' })).toBeNull()
     expect(screen.queryByText('观看状态')).toBeNull()
     expect(container.querySelector('.ll-media-action-secondary--single')).not.toBeNull()
+  })
+
+  it('通过 MediaCapabilities 协商 GPU 硬件解码选定 fMP4 原画直通，展示硬解与帧率诊断并支持逐级降级', async () => {
+    expect(videoCodecParameter({ type: 'video', codec: 'hevc', bit_depth: 8 })).toBe('hvc1.1.6.L120.90')
+    expect(videoCodecParameter({ type: 'video', codec: 'hevc', profile: 'Main 10', video_range: 'PQ' })).toBe(
+      'hvc1.2.4.L153.B0',
+    )
+    expect(videoCodecParameter({ type: 'video', codec: 'av1', bit_depth: 10 })).toBe('av01.0.13M.10')
+    expect(videoCodecParameter({ type: 'video', codec: 'vp9', bit_depth: 10 })).toBe('vp09.02.10.10')
+    expect(videoCodecParameter({ type: 'video', codec: 'h264', profile: 'High 10' })).toBe('avc1.6e0028')
+    expect(videoCodecParameter({ type: 'video', codec: 'h264', width: 3840, height: 2160 })).toBe('avc1.640033')
+
+    const uhdSources = [
+      {
+        id: 'uhd',
+        name: '4K HDR 原盘',
+        container: 'mkv',
+        size: 16 * 1024 * 1024 * 1024,
+        bitrate: 42_000_000,
+        direct_stream_source_id: 'uhd_fmp4',
+        compatible_source_id: 'uhd_auto',
+        streams: [
+          {
+            type: 'video',
+            codec: 'hevc',
+            profile: 'Main 10',
+            bit_depth: 10,
+            frame_rate: 23.976,
+            width: 3840,
+            height: 2160,
+            video_range: 'PQ',
+          },
+          { type: 'audio', codec: 'eac3', channels: 6, channel_layout: '5.1', is_default: true },
+        ],
+      },
+      { id: 'uhd_fmp4', name: '原画直通 (fMP4) · AAC 音频', container: 'hls' },
+      { id: 'uhd_auto', name: '自适应 · 480p / 720p', container: 'hls' },
+    ]
+
+    const origMediaCapabilities = Object.getOwnPropertyDescriptor(navigator, 'mediaCapabilities')
+    const origGetQuality = Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype, 'getVideoPlaybackQuality')
+    let powerEfficient = true
+    const decodingInfo = vi.fn(async ({ video }: { video?: { contentType?: string } }) => ({
+      supported: true,
+      smooth: true,
+      powerEfficient: video?.contentType?.includes('hvc1.2.4.L153.B0') ? powerEfficient : true,
+    }))
+    Object.defineProperty(navigator, 'mediaCapabilities', {
+      configurable: true,
+      value: { decodingInfo },
+    })
+    Object.defineProperty(HTMLVideoElement.prototype, 'getVideoPlaybackQuality', {
+      configurable: true,
+      value: () => ({ totalVideoFrames: 480, droppedVideoFrames: 1 }),
+    })
+    vi.spyOn(HTMLMediaElement.prototype, 'canPlayType').mockImplementation(type =>
+      type.includes('mpegurl') ? 'maybe' : '',
+    )
+    vi.stubGlobal('MediaError', { MEDIA_ERR_DECODE: 3, MEDIA_ERR_SRC_NOT_SUPPORTED: 4, MEDIA_ERR_NETWORK: 2 })
+
+    try {
+      // GPU 支持硬解时优选 fMP4 直通；仅支持软解时自动降级到服务端自适应转码，避免 4K HDR 软解卡顿。
+      expect(await resolveOptimalLocalSource(uhdSources)).toBe('uhd_fmp4')
+      powerEfficient = false
+      expect(await resolveOptimalLocalSource(uhdSources)).toBe('uhd_auto')
+      powerEfficient = true
+
+      calls.post.mockResolvedValue({ reported: true })
+      let sessions = 0
+      calls.get.mockImplementation((url: string, { params }: { params?: Record<string, string> } = {}) => {
+        if (url.endsWith('/detail')) {
+          return {
+            item_id: 'uhd-film',
+            item_type: 'Movie',
+            title: '奥本海默',
+            year: 2023,
+            media_sources: uhdSources,
+          }
+        }
+        const sourceId = params?.media_source_id ?? 'uhd'
+        return {
+          content_url: `/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=uhd-film&media_source_id=${sourceId}`,
+          media_source_id: sourceId,
+          play_session_id: `uhd-ps-${++sessions}`,
+          duration_ms: 180_000,
+        }
+      })
+
+      const { container } = await renderWithProviders(PlayerPage, {
+        initialRoute: '/media-library/play?item=uhd-film',
+      })
+      const video = container.querySelector('video')!
+      await waitFor(() => expect(new URL(video.src).searchParams.get('media_source_id')).toBe('uhd_fmp4'))
+
+      await fireEvent.loadedMetadata(video)
+      await fireEvent.playing(video)
+      expect(calls.post).toHaveBeenCalledWith(
+        'mediaserver/progress',
+        expect.objectContaining({
+          state: 'started',
+          media_source_id: 'uhd_fmp4',
+          play_method: 'DirectStream',
+        }),
+        expect.anything(),
+      )
+
+      await fireEvent.click(screen.getByRole('button', { name: '播放信息' }))
+      expect(await screen.findByText('原画直通 (fMP4)')).toBeTruthy()
+      expect(await screen.findByText('GPU 硬件解码')).toBeTruthy()
+      expect(screen.getByText('3840 × 2160')).toBeTruthy()
+      expect(screen.getByText(/HEVC · PQ/u)).toBeTruthy()
+      expect(screen.getByText('已渲染 480 帧 · 掉帧 1')).toBeTruthy()
+
+      // 若运行期硬件解码器异常报错，自动平滑降级到自适应 H.264 转码流并保留播放位置。
+      video.currentTime = 42
+      Object.defineProperty(video, 'error', { configurable: true, value: { code: 3 } })
+      await fireEvent.error(video)
+      await waitFor(() => expect(new URL(video.src).searchParams.get('media_source_id')).toBe('uhd_auto'))
+      await fireEvent.loadedMetadata(video)
+      expect(video.currentTime).toBe(42)
+    } finally {
+      vi.unstubAllGlobals()
+      if (origMediaCapabilities) Object.defineProperty(navigator, 'mediaCapabilities', origMediaCapabilities)
+      else delete (navigator as { mediaCapabilities?: unknown }).mediaCapabilities
+      if (origGetQuality) {
+        Object.defineProperty(HTMLVideoElement.prototype, 'getVideoPlaybackQuality', origGetQuality)
+      } else {
+        delete (HTMLVideoElement.prototype as { getVideoPlaybackQuality?: unknown }).getVideoPlaybackQuality
+      }
+    }
+  })
+
+  it('媒体库继续观看标签页过滤音乐、音频与 Navidrome 条目', async () => {
+    calls.get.mockImplementation((url: string) => {
+      if (url === 'mediaserver/library') return [{ id: 'movies', name: '电影' }]
+      if (url === 'mediaserver/filters') return {}
+      if (url === 'mediaserver/playing') {
+        return [
+          { item_id: 'm1', title: '继续观看电影', type: '电影', item_type: 'Movie' },
+          { item_id: 'a1', title: '床边故事', type: '音乐', item_type: 'Audio' },
+          { item_id: 'al1', title: '叶惠美', item_type: 'MusicAlbum' },
+          { item_id: 'n1', title: '七里香', server_type: 'navidrome' },
+        ]
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?tab=playing',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByText('继续观看电影')).toBeTruthy()
+    expect(screen.queryByText('床边故事')).toBeNull()
+    expect(screen.queryByText('叶惠美')).toBeNull()
+    expect(screen.queryByText('七里香')).toBeNull()
+  })
+
+  it('详情页点击标为已看与标为未看只做原位状态更新，不触发整页重载也不复位分季', async () => {
+    let libraryCalls = 0
+    let seriesPlayed = false
+    let season2Played = false
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url === 'mediaserver/library') {
+        libraryCalls += 1
+        return [{ id: 'shows', name: '剧集' }]
+      }
+      if (url === 'mediaserver/detail' && params?.itemid === 's1') {
+        return {
+          item_id: 's1',
+          item_type: 'Series',
+          title: '不刷页剧集',
+          played: seriesPlayed,
+          unplayed_count: seriesPlayed ? 0 : 2,
+        }
+      }
+      if (url === 'mediaserver/browse' && params?.parent_id === 's1') {
+        return {
+          items: [
+            {
+              item_id: 'sn1',
+              item_type: 'Season',
+              title: '第 1 季',
+              season_number: 1,
+              child_count: 1,
+              played: true,
+              unplayed_count: 0,
+            },
+            {
+              item_id: 'sn2',
+              item_type: 'Season',
+              title: '第 2 季',
+              season_number: 2,
+              child_count: 2,
+              played: season2Played,
+              unplayed_count: season2Played ? 0 : 2,
+            },
+          ],
+          total_count: 2,
+          has_more: false,
+        }
+      }
+      if (url === 'mediaserver/browse' && params?.parent_id === 'sn2') {
+        return {
+          items: [
+            {
+              item_id: 'e21',
+              item_type: 'Episode',
+              title: '第二季第一集',
+              season_number: 2,
+              episode_number: 1,
+              played: season2Played,
+            },
+          ],
+          total_count: 1,
+          has_more: false,
+        }
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+    calls.post.mockImplementation((url: string, body: { played?: boolean }) => {
+      if (url === 'mediaserver/played') {
+        seriesPlayed = Boolean(body.played)
+        season2Played = Boolean(body.played)
+      }
+      return true
+    })
+
+    await renderWithProviders(Library, {
+      initialRoute: '/media-library/local?library=shows&item=s1',
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByText('第二季第一集')).toBeTruthy()
+    expect(libraryCalls).toBe(1)
+
+    await fireEvent.click(await screen.findByRole('button', { name: '标为已看' }))
+    expect(await screen.findByRole('button', { name: '标为未看' })).toBeTruthy()
+    // 切换已看后不重走整页 load()，不重新请求媒体库列表，也不清空当前分季单集
+    expect(libraryCalls).toBe(1)
+    expect(screen.getByText('第二季第一集')).toBeTruthy()
+
+    await fireEvent.click(screen.getByRole('button', { name: '标为未看' }))
+    expect(await screen.findByRole('button', { name: '标为已看' })).toBeTruthy()
+    expect(libraryCalls).toBe(1)
+    expect(screen.getByText('第二季第一集')).toBeTruthy()
+  })
+
+  it('从独立播放页返回媒体库列表或详情页保留 KeepAlive 实例，仅原位同步播放进度而不整页刷新', async () => {
+    let libraryCalls = 0
+    let rootBrowseCalls = 0
+    let moviePlayed = false
+    let moviePercent = 0
+    calls.get.mockImplementation((url: string, { params }: { params?: Record<string, unknown> } = {}) => {
+      if (url === 'mediaserver/library') {
+        libraryCalls += 1
+        return [{ id: 'movies', name: '电影' }]
+      }
+      if (url === 'mediaserver/filters') return {}
+      if (url === 'mediaserver/browse' && !params?.parent_id) {
+        rootBrowseCalls += 1
+        return {
+          items: [
+            {
+              item_id: 'm1',
+              item_type: 'Movie',
+              title: '返回不刷新电影',
+              played: moviePlayed,
+              played_percentage: moviePercent,
+            },
+          ],
+          total_count: 1,
+          has_more: false,
+          next_start_index: 1,
+        }
+      }
+      if (url === 'mediaserver/detail' && params?.itemid === 'm1') {
+        return {
+          item_id: 'm1',
+          item_type: 'Movie',
+          title: '返回不刷新电影',
+          played: moviePlayed,
+          played_percentage: moviePercent,
+        }
+      }
+      return { items: [], total_count: 0, has_more: false }
+    })
+
+    const StandalonePlayerStub = defineComponent({ template: '<div data-testid="player-stub">播放器占位</div>' })
+    const MainShellHost = defineComponent({
+      setup() {
+        const route = useRoute()
+        const isStandaloneRoute = computed(() => Boolean(route.meta.standaloneLayout))
+        const isKeepAliveRoute = computed(() => {
+          if (isStandaloneRoute.value) return false
+          const { keepAlive } = route.meta
+          return typeof keepAlive === 'function' ? Boolean(keepAlive(route)) : Boolean(keepAlive)
+        })
+        const routeCacheKey = computed(() => {
+          if (typeof route.meta.keepAliveKey === 'function') return String(route.meta.keepAliveKey(route))
+          return route.path
+        })
+        return { route, isStandaloneRoute, isKeepAliveRoute, routeCacheKey }
+      },
+      template: `
+        <router-view v-slot="{ Component }">
+          <div :style="{ display: isStandaloneRoute ? 'none' : 'contents' }">
+            <keep-alive :max="24">
+              <component :is="Component" v-if="isKeepAliveRoute" :key="routeCacheKey" />
+            </keep-alive>
+            <component :is="Component" v-if="!isStandaloneRoute && !isKeepAliveRoute" :key="route.fullPath" />
+          </div>
+          <div v-if="isStandaloneRoute">
+            <component :is="Component" :key="route.fullPath" />
+          </div>
+        </router-view>
+      `,
+    })
+
+    const { router } = await renderWithProviders(MainShellHost, {
+      initialRoute: '/media-library/local',
+      initialState: { user: { userID: 7 } },
+      routes: [
+        {
+          path: '/media-library/local',
+          component: Library,
+          meta: {
+            keepAlive: true,
+            keepAliveKey: to => (to.query.item ? to.fullPath : to.path),
+          },
+        },
+        {
+          path: '/media-library/play',
+          component: StandalonePlayerStub,
+          meta: { standaloneLayout: true },
+        },
+      ],
+      global: { stubs: { VScrollToTopBtn: true } },
+    })
+
+    expect(await screen.findByText('返回不刷新电影')).toBeTruthy()
+    expect(libraryCalls).toBe(1)
+    expect(rootBrowseCalls).toBe(1)
+
+    // 进入详情页
+    await router.push('/media-library/local?item=m1')
+    expect(await screen.findByRole('button', { name: '标为已看' })).toBeTruthy()
+    expect(libraryCalls).toBe(2)
+
+    // 切入全屏播放页并在播放页上报已看完进度
+    await router.push('/media-library/play?item=m1')
+    expect(await screen.findByTestId('player-stub')).toBeTruthy()
+    moviePlayed = true
+    moviePercent = 100
+    notifyLocalWatchChange(7, ['m1'], { server: LOCAL_SERVER })
+
+    // 返回详情页：不触发整页重载（libraryCalls 不增长），原位同步为「标为未看」
+    await router.push('/media-library/local?item=m1')
+    expect(await screen.findByRole('button', { name: '标为未看' })).toBeTruthy()
+    expect(libraryCalls).toBe(2)
+
+    // 再返回列表页：不触发整页重载（rootBrowseCalls 不增长），保留列表
+    await router.push('/media-library/local')
+    expect(await screen.findByText('返回不刷新电影')).toBeTruthy()
+    expect(libraryCalls).toBe(2)
+    expect(rootBrowseCalls).toBe(1)
   })
 })
