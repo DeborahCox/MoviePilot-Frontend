@@ -18,6 +18,7 @@ import {
 import { server } from '@tests/support/msw/server'
 import { renderWithProviders } from '@tests/support/render'
 import { readNativeCardMenu } from '@tests/support/nativeCardMenu'
+import { compileSfcStyleSelectors } from '@tests/support/sfcStyles'
 import { nativeCardMenus } from '@/native/card'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createI18n } from 'vue-i18n'
@@ -1292,6 +1293,30 @@ describe('SubscribeCard completed history mode', () => {
     expect(mocks.openSharedDialog).not.toHaveBeenCalled()
     expect(media.page_open).toBe(true)
   })
+
+  it('registers history and active cards with distinct native menu keys', async () => {
+    setViewport(1024)
+    observeElementsImmediately()
+    const { container, media, rerender } = await renderCard(historyMedia, { isHistory: true })
+    const root = container.querySelector('.subscribe-card')!
+
+    const historyMenu = readNativeCardMenu(root)!
+    expect(historyMenu.items.map(item => item.title)).toContain('订阅活动')
+    const historyTarget = nativeCardMenus.targetFor(root)!
+    expect(nativeCardMenus.titleFor(historyTarget.ownerId)).toBe(media.name)
+    const historyPresentationId = historyMenu.presentationId
+
+    await rerender({ media, isHistory: false })
+    const activeRoot = container.querySelector('.subscribe-card')!
+    expect(activeRoot).not.toBe(root)
+    const activeMenu = readNativeCardMenu(activeRoot)!
+    expect(activeMenu.items.map(item => item.title)).not.toContain('删除记录')
+    const activeTarget = nativeCardMenus.targetFor(activeRoot)!
+    expect(activeTarget.ownerId).not.toBe(historyTarget.ownerId)
+    expect(nativeCardMenus.titleFor(historyTarget.ownerId)).toBeUndefined()
+    expect(nativeCardMenus.titleFor(activeTarget.ownerId)).toBe(media.name)
+    expect(nativeCardMenus.menus.isCurrent(historyPresentationId)).toBe(false)
+  })
 })
 
 describe('SubscribeCard compact execution vocabulary', () => {
@@ -1301,5 +1326,16 @@ describe('SubscribeCard compact execution vocabulary', () => {
       const text = i18n.global.t(`subscribe.execution.label.${label}`, { time: '02:20' })
       expect([...text].length).toBeLessThanOrEqual(label === 'waiting' ? 8 : 5)
     }
+  })
+})
+
+describe('SubscribeCard scoped styles', () => {
+  it('keeps mobile dark and glass theme rules scoped to .subscribe-card instead of bare html root', () => {
+    const scopeId = 'data-v-subscribe-card'
+    const selectors = compileSfcStyleSelectors('src/components/cards/SubscribeCard.vue', scopeId)
+
+    expect(selectors).toContain(`html[data-glass-color-scheme=dark] .subscribe-card[${scopeId}]`)
+    expect(selectors).toContain(`html[data-theme=glass] .subscribe-card[${scopeId}]`)
+    expect(selectors.filter(selector => /^html(?:\[[^\]]+\])*$/u.test(selector))).toEqual([])
   })
 })

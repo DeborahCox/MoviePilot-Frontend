@@ -42,6 +42,7 @@ import { useGlobalOfflineStatus } from '@/composables/useOfflineStatus'
 import { clearContentBackdrop, contentBackdropKind, contentBackdropUrl } from '@/composables/useContentBackdrop'
 import { getSharedData, invalidateSharedData } from '@/utils/sharedDataCache'
 import { NativeLayoutAdapter } from '@/native/layout'
+import { DEFAULT_PERMISSIONS } from '@/utils/permission'
 import { defineComponent, h, type PropType } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -150,7 +151,7 @@ interface RenderDetailOptions {
   movieSubscribe?: Partial<Subscribe>
   notExists?: NotExistMediaInfo[]
   notExistsStatus?: number
-  permissions?: Record<string, boolean>
+  permissions?: Record<string, unknown>
   selectedSites?: number[]
   setupHandlers?: () => void
   sites?: Site[]
@@ -734,6 +735,52 @@ describe('MediaDetailView detail and actions', () => {
     expect(mocks.openSharedDialog).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['电影', 'movieSiteListUrl' as const, createMediaInfo({ title: '权限拒绝电影', tmdb_id: 8701, type: '电影' })],
+    ['电视剧', 'tvSiteListUrl' as const, createMediaInfo({ title: '权限拒绝剧集', tmdb_id: 8702, type: '电视剧' })],
+  ])(
+    'does not query %s site media list or open site selection without manage.site feature',
+    async (type, urlKey, media) => {
+      const site = createSubscribeSite({ id: 93, is_active: true, name: '受限站点' })
+      const requestedPaths: string[] = []
+      const recordRequest = ({ request }: { request: Request }) => {
+        requestedPaths.push(new URL(request.url).pathname)
+      }
+      server.events.on('request:start', recordRequest)
+      try {
+        await renderDetail({
+          media: type === '电视剧' ? { ...media, season: 1 } : media,
+          permissions: {
+            discovery: true,
+            manage: true,
+            search: true,
+            subscribe: true,
+            features: { ...DEFAULT_PERMISSIONS.features, 'manage.site': false },
+          },
+          selectedSites: [93],
+          sites: [site],
+          type,
+        })
+
+        await fireEvent.click(await screen.findByRole('button', { name: /搜索字幕/ }))
+
+        await waitFor(() => expect(mocks.routerPush).toHaveBeenCalledOnce())
+        expect(mocks.routerPush).toHaveBeenCalledWith(
+          expect.objectContaining({
+            path: '/resource',
+            query: expect.objectContaining({ result_type: 'subtitle' }),
+          }),
+        )
+        expect(mocks.openSharedDialog).not.toHaveBeenCalled()
+        const siteListPath = new URL(urlKey === 'movieSiteListUrl' ? movieSiteListUrl : tvSiteListUrl).pathname
+        expect(requestedPaths).not.toContain(siteListPath)
+        // 已知缺口：querySelectedSites() 没有 MANAGE_SITE 守卫，仍会请求 IndexerSites，因此这里只断言站点目录与选站弹窗被拒绝。
+      } finally {
+        server.events.removeListener('request:start', recordRequest)
+      }
+    },
+  )
+
   it('opens site selection with an empty selection when the setting has no value', async () => {
     const site = createSubscribeSite({ id: 92, is_active: true, name: '空设置站点' })
     await renderDetail({ permissions: { discovery: true, manage: true, search: true, subscribe: true } })
@@ -898,6 +945,92 @@ describe('MediaDetailView detail and actions', () => {
 
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith('获取播放链接失败！'))
     expect(mocks.openMediaServerItem).not.toHaveBeenCalled()
+  })
+
+  it('falls back to local library playback when movie status points to a disabled external server', async () => {
+    server.use(
+      mediaPlayHandler('emby-movie-1', { message: '未配置媒体服务器', success: false }),
+      http.get('http://localhost/api/v1/mediaserver/clients', () =>
+        apiJson([{ name: 'MoviePilot Local', type: 'local' }]),
+      ),
+      http.get('http://localhost/api/v1/mediaserver/search', ({ request }) => {
+        expect(new URL(request.url).searchParams.get('server')).toBe('MoviePilot Local')
+        return apiJson([
+          {
+            id: 'local-movie-99',
+            item_id: 'local-movie-99',
+            title: '详情测试电影',
+            year: '2026',
+            type: '电影',
+            server: 'MoviePilot Local',
+          },
+        ])
+      }),
+      http.get(mediaApiUrls.play('local-movie-99'), ({ request }) => {
+        expect(new URL(request.url).searchParams.get('server')).toBe('MoviePilot Local')
+        return apiJson({
+          item_id: 'local-movie-99',
+          server_id: 'MoviePilot Local',
+          server_type: 'local',
+          url: '/media-library/play?item=local-movie-99',
+        })
+      }),
+    )
+    await renderDetail({
+      existsResponse: { data: { item: { id: 'emby-movie-1', server: 'Emby' } }, success: true },
+    })
+
+    await fireEvent.click(await screen.findByRole('button', { name: /在线播放/ }))
+
+    await waitFor(() =>
+      expect(mocks.routerPush).toHaveBeenCalledWith({
+        path: '/media-library/play',
+        query: { item: 'local-movie-99' },
+      }),
+    )
+    expect(mocks.toastError).not.toHaveBeenCalled()
+  })
+
+  it('falls back to local library episodes when TV status points to a disabled external server', async () => {
+    const media = createSubscribeTv({ media_id: '9309', tmdb_id: 9309, title: '哈利·波特', year: '2026' })
+    server.use(
+      mediaRemoteExistsHandler({ 1: [1] }),
+      http.get('http://localhost/api/v1/mediaserver/clients', () =>
+        apiJson([{ name: 'MoviePilot Local', type: 'local' }]),
+      ),
+      http.get('http://localhost/api/v1/mediaserver/search', () =>
+        apiJson([
+          {
+            id: 'local-tv-9309',
+            item_id: 'local-tv-9309',
+            title: '哈利·波特',
+            year: '2026',
+            type: '电视剧',
+            server: 'MoviePilot Local',
+          },
+        ]),
+      ),
+      http.get('http://localhost/api/v1/mediaserver/episodes', ({ request }) => {
+        const params = new URL(request.url).searchParams
+        if (params.get('server') === 'Emby') {
+          return HttpResponse.json({ detail: '未找到已入库电视剧' }, { status: 404 })
+        }
+        expect(params.get('itemid')).toBe('local-tv-9309')
+        expect(params.get('server')).toBe('MoviePilot Local')
+        return apiJson({ 1: { 1: 'local-ep-1' } })
+      }),
+      tmdbSeasonEpisodesHandler(9309, 1, [createTmdbEpisode({ episode_number: 1, name: '魔法石', season_number: 1 })]),
+    )
+    await renderDetail({
+      media,
+      existsResponse: { data: { item: { id: 'emby-tv-9309', server: 'Emby' } }, success: true },
+      type: '电视剧',
+    })
+
+    await fireEvent.click(await screen.findByRole('button', { name: /在线播放/ }))
+
+    expect(await screen.findByText('魔法石')).toBeVisible()
+    expect(screen.queryByText(/没有可播放的已入库剧集/)).toBeNull()
   })
 })
 

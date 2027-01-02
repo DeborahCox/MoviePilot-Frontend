@@ -51,6 +51,7 @@ async function renderSearchBar(
   overrides: {
     musicEnabled?: boolean
     managePermission?: boolean
+    manageSitePermission?: boolean
     searchPermission?: boolean
     searchSource?: string
     subscribePermission?: boolean
@@ -73,6 +74,10 @@ async function renderSearchBar(
           manage: overrides.managePermission ?? false,
           search: overrides.searchPermission ?? false,
           subscribe: overrides.subscribePermission ?? false,
+          features: {
+            ...DEFAULT_PERMISSIONS.features,
+            'manage.site': overrides.manageSitePermission ?? true,
+          },
         },
         userName: 'tester',
         superUser: overrides.superUser ?? false,
@@ -95,9 +100,18 @@ async function renderSearchBar(
 
 /** 定位包含指定标题的搜索结果条目。 */
 function getSearchItem(title: string): HTMLElement {
-  const item = screen.getByText(title).closest('.v-list-item')
+  const item = screen.getByText(title).closest('[role="option"]')
   if (!(item instanceof HTMLElement)) throw new Error(`Search item not found: ${title}`)
   return item
+}
+
+/** 匹配完整文本（兼容高亮 mark 拆分子节点）的辅助查询器。 */
+function findRowTitle(text: string): HTMLElement | null {
+  return (
+    Array.from(document.querySelectorAll<HTMLElement>('.mp-search-row__title')).find(
+      el => el.textContent?.trim() === text,
+    ) ?? null
+  )
 }
 
 describe('SearchBarDialog media source selection', () => {
@@ -384,9 +398,9 @@ describe('SearchBarDialog media source selection', () => {
 
     await user.type(input, 'aLpHa')
 
-    expect(screen.getByText('Alpha visible')).toBeInTheDocument()
-    expect(Boolean(screen.queryByText('Alpha private'))).toBe(superUser)
-    expect(screen.queryByText('Unrelated')).not.toBeInTheDocument()
+    expect(findRowTitle('Alpha visible')).toBeInTheDocument()
+    expect(Boolean(findRowTitle('Alpha private'))).toBe(superUser)
+    expect(findRowTitle('Unrelated')).toBeNull()
     expect(getSearchItem('影视')).toBeInTheDocument()
     expect(getSearchItem('搜索订阅分享')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '选择站点' })).toHaveLength(3)
@@ -404,7 +418,7 @@ describe('SearchBarDialog media source selection', () => {
 
     await user.type(input, 'aLpHa')
 
-    expect(screen.getByText('Alpha menu')).toBeInTheDocument()
+    expect(findRowTitle('Alpha menu')).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: '选择站点' })).toHaveLength(3)
   })
 
@@ -690,6 +704,84 @@ describe('SearchBarDialog media source selection', () => {
     })
   })
 
+  it('无 manage.site 功能权限时 Web 选站入口不加载站点目录', async () => {
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({
+      managePermission: true,
+      manageSitePermission: false,
+      searchPermission: true,
+    })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+    await user.type(input, '周杰伦')
+
+    const selectors = [
+      within(getSearchItem('在站点中搜索种子资源')).getByRole('button', { name: '选择站点' }),
+      within(getSearchItem('在站点中搜索音乐资源')).getByRole('button', { name: '选择站点' }),
+    ]
+    for (const selector of selectors) {
+      await user.click(selector)
+      expect(screen.queryByPlaceholderText('输入站点名称筛选...')).not.toBeInTheDocument()
+    }
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('无 manage.site 功能权限时原生面板选站入口不加载站点且直接搜索仍可用', async () => {
+    const dialog = ref<InstanceType<typeof SearchBarDialog>>()
+    const host = defineComponent({
+      inheritAttrs: false,
+      setup: () => () => h(SearchBarDialog, { ref: dialog, modelValue: false }),
+    })
+    const { router } = await renderSearchBar(
+      { managePermission: true, manageSitePermission: false, searchPermission: true },
+      host,
+    )
+    const panel = () => dialog.value!.nativePanel()
+    panel().onQuery?.('演示关键词')
+    const resource = (type: string) => panel().sections[0].items.find(item => item.id === `resource-${type}`)!
+
+    await resource('torrent')
+      .children!.find(item => item.id === 'sites-torrent')!
+      .invoke?.()
+    await resource('music')
+      .children!.find(item => item.id === 'sites-music')!
+      .invoke?.()
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(document.querySelector('.mp-site-panel__grid')).toBeNull()
+
+    const page = () => dialog.value!.nativeSearchPage()
+    page().onQuery?.('演示关键词')
+    const categories = () => page().sections.find(section => section.id === 'resources')!.items
+    for (const type of ['torrent', 'music', 'subtitle']) {
+      const item = categories().find(entry => entry.id === `resource-${type}`)!
+      await item.invoke?.()
+      expect(item.children!.filter(child => child.id.startsWith('native-sites-select-'))).toEqual([])
+      expect(item.children!.find(child => child.primary)!.enabled).toBe(false)
+      await item.children!.find(child => child.id === `native-sites-load-${type}`)!.invoke?.()
+    }
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/')
+    expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+    expect(
+      categories()
+        .find(entry => entry.id === 'resource-torrent')!
+        .children!.find(child => child.primary)!.enabled,
+    ).toBe(false)
+
+    // 原生面板中的直接搜索不依赖站点管理权限，仍可跳转到资源页。
+    await categories()
+      .find(entry => entry.id === 'resource-music')!
+      .children!.find(child => child.primary)!
+      .invoke?.()
+    await waitFor(() => expect(router.currentRoute.value.path).toBe('/resource'))
+    expect(router.currentRoute.value.query).toMatchObject({
+      keyword: '演示关键词',
+      result_type: 'torrent',
+      type: '音乐',
+    })
+  })
+
   it('hides both music search actions and never loads music sites when globally disabled', async () => {
     const user = userEvent.setup()
     await renderSearchBar({ searchPermission: true, musicEnabled: false })
@@ -698,5 +790,172 @@ describe('SearchBarDialog media source selection', () => {
     expect(screen.queryByText('歌曲或专辑')).not.toBeInTheDocument()
     expect(getSearchItem('在站点中搜索种子资源')).toBeInTheDocument()
     expect(mocks.apiGet).not.toHaveBeenCalledWith('site/media/music')
+  })
+
+  it('supports keyboard arrow navigation, Tab scope cycling, and Enter on highlighted item', async () => {
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({ searchPermission: true, managePermission: true })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+
+    await user.type(input, '流浪地球')
+    expect(getSearchItem('影视')).toHaveAttribute('aria-selected', 'true')
+
+    // 切到站点资源作用域，首项自动高亮为种子搜索并可直接回车执行。
+    await user.keyboard('{Tab}{Tab}')
+    const sitesTab = screen.getByRole('tab', { name: '站点资源' })
+    expect(sitesTab).toHaveAttribute('aria-selected', 'true')
+    expect(getSearchItem('在站点中搜索种子资源')).toHaveAttribute('aria-selected', 'true')
+
+    await user.keyboard('{ArrowDown}')
+    expect(getSearchItem('在站点中搜索音乐资源')).toHaveAttribute('aria-selected', 'true')
+
+    await user.keyboard('{Enter}')
+    await waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/resource')
+      expect(router.currentRoute.value.query).toMatchObject({
+        keyword: '流浪地球',
+        type: '音乐',
+        result_type: 'torrent',
+      })
+    })
+  })
+
+  it('supports pinyin initials, multi-token search, and scope prefix shortcuts', async () => {
+    mocks.navMenus.mockReturnValue([
+      { title: '下载器管理', icon: 'mdi-download', to: '/downloading' },
+      { title: '探索发现', icon: 'mdi-compass', to: '/discover' },
+    ])
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({ searchPermission: true })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+
+    await user.type(input, '> xzq')
+    expect(screen.getByText('下载器管理')).toBeInTheDocument()
+    expect(screen.queryByText('影视')).not.toBeInTheDocument()
+
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(router.currentRoute.value.path).toBe('/downloading'))
+  })
+
+  it('drills into the embedded site picker with site filtering and Esc back navigation', async () => {
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({ managePermission: true, searchPermission: true })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+
+    await user.type(input, '三体')
+    await user.click(within(getSearchItem('在站点中搜索种子资源')).getByRole('button', { name: '选择站点' }))
+
+    const filterInput = await screen.findByPlaceholderText('输入站点名称筛选...')
+    expect(screen.getByText('音乐站')).toBeInTheDocument()
+    expect(screen.getByText('综合站')).toBeInTheDocument()
+
+    await user.type(filterInput, '综合')
+    expect(screen.getByText('综合站')).toBeInTheDocument()
+    expect(screen.queryByText('音乐站')).not.toBeInTheDocument()
+
+    // 按 Esc 仅返回主搜索视图，不直接关闭整个搜索浮窗。
+    await user.keyboard('{Escape}')
+    expect(await screen.findByPlaceholderText('搜索电影、剧集以及更多...')).toBeInTheDocument()
+
+    // 重新进入选站并提交。
+    await user.click(within(getSearchItem('在站点中搜索种子资源')).getByRole('button', { name: '选择站点' }))
+    await screen.findByText('综合站')
+    await user.click(screen.getByRole('button', { name: '搜索' }))
+    await waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/resource')
+      expect(router.currentRoute.value.query).toMatchObject({
+        keyword: '三体',
+        result_type: 'torrent',
+      })
+    })
+  })
+
+  it('does not fetch metadata until dialog opens and clears input via clear button', async () => {
+    const defaultGet = mocks.apiGet.getMockImplementation()!
+    mocks.apiGet.mockImplementation((path: string) => (path === 'subscribe/' ? Promise.resolve([]) : defaultGet(path)))
+    const user = userEvent.setup()
+    const open = ref(false)
+    const host = defineComponent({
+      inheritAttrs: false,
+      setup: () => () =>
+        h(SearchBarDialog, {
+          modelValue: open.value,
+          'onUpdate:modelValue': (val: boolean) => {
+            open.value = val
+          },
+          showActivator: true,
+        }),
+    })
+    await renderSearchBar({ searchPermission: true, subscribePermission: true }, host)
+
+    expect(mocks.apiGet).not.toHaveBeenCalled()
+
+    open.value = true
+    const input = (await screen.findByPlaceholderText('搜索电影、剧集以及更多...')) as HTMLInputElement
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledWith('system/setting/public/IndexerSites'))
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalledWith('subscribe/'))
+
+    await user.type(input, '测试关键词')
+    expect(input.value).toBe('测试关键词')
+
+    await user.click(screen.getByRole('button', { name: '清空搜索词' }))
+    expect(input.value).toBe('')
+  })
+
+  it('restores default site selections in embedded site picker and submits updated choices', async () => {
+    const user = userEvent.setup()
+    const { router } = await renderSearchBar({ managePermission: true, searchPermission: true })
+    const input = await screen.findByPlaceholderText('搜索电影、剧集以及更多...')
+
+    await user.type(input, '沙丘')
+    await user.click(within(getSearchItem('在站点中搜索种子资源')).getByRole('button', { name: '选择站点' }))
+
+    await screen.findByText('综合站')
+    await user.click(screen.getByText('音乐站'))
+    const restoreBtn = screen.getByRole('button', { name: '恢复默认' })
+    expect(restoreBtn).toBeInTheDocument()
+
+    await user.click(restoreBtn)
+    expect(screen.queryByRole('button', { name: '恢复默认' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '搜索' }))
+    await waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/resource')
+      expect(router.currentRoute.value.query).toMatchObject({
+        keyword: '沙丘',
+        sites: '11,99',
+      })
+    })
+  })
+
+  it('hides PWA footer dock via root attribute when mobile fullscreen search opens and restores on close', async () => {
+    const originalInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 })
+    window.dispatchEvent(new Event('resize'))
+    try {
+      const open = ref(true)
+      const host = defineComponent({
+        inheritAttrs: false,
+        setup: () => () =>
+          h(SearchBarDialog, {
+            modelValue: open.value,
+            'onUpdate:modelValue': (val: boolean) => {
+              open.value = val
+            },
+            showActivator: true,
+          }),
+      })
+      const user = userEvent.setup()
+      await renderSearchBar({ searchPermission: true }, host)
+
+      await waitFor(() => expect(document.documentElement.getAttribute('data-global-search-open')).toBe('true'))
+      const cancelBtn = await screen.findByRole('button', { name: '取消' })
+      await user.click(cancelBtn)
+      await waitFor(() => expect(document.documentElement.getAttribute('data-global-search-open')).toBeNull())
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: originalInnerWidth })
+      window.dispatchEvent(new Event('resize'))
+      document.documentElement.removeAttribute('data-global-search-open')
+    }
   })
 })

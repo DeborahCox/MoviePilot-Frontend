@@ -10,17 +10,22 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   apiGet: vi.fn(),
+  apiPost: vi.fn(),
   toastError: vi.fn(),
   toastInfo: vi.fn(),
+  toastSuccess: vi.fn(),
   storages: vi.fn(),
 }))
 
 vi.mock('@/api', () => ({
-  default: { get: (...args: unknown[]) => mocks.apiGet(...args) },
+  default: {
+    get: (...args: unknown[]) => mocks.apiGet(...args),
+    post: (...args: unknown[]) => mocks.apiPost(...args),
+  },
 }))
 
 vi.mock('vue-toastification', () => ({
-  useToast: () => ({ error: mocks.toastError, info: mocks.toastInfo }),
+  useToast: () => ({ error: mocks.toastError, info: mocks.toastInfo, success: mocks.toastSuccess }),
 }))
 
 vi.mock('@/api/storage', () => ({ listStorageOptions: mocks.storages }))
@@ -105,6 +110,86 @@ describe('DownloaderInfoDialog allowed users', () => {
     await waitFor(() =>
       expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ allowed_users: ['bob'] }), 'QB'),
     )
+  })
+})
+
+describe('DownloaderInfoDialog 连接测试', () => {
+  beforeEach(() => {
+    mocks.apiGet.mockReset().mockResolvedValue([])
+    mocks.apiPost.mockReset()
+    mocks.toastError.mockReset()
+    mocks.toastInfo.mockReset()
+    mocks.toastSuccess.mockReset()
+  })
+
+  it('点击测试连接调用 system/connection/test 并展示成功结果与耗时', async () => {
+    mocks.apiPost.mockResolvedValue({ connected: true, elapsed_ms: 128 })
+    await renderWithProviders(DownloaderInfoDialog, {
+      props: { modelValue: true, downloader: qbDownloader, downloaders: [qbDownloader] },
+      global: { stubs: { VDialogCloseBtn: true } },
+    })
+
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '测试连接' }))
+
+    await waitFor(() =>
+      expect(mocks.apiPost).toHaveBeenCalledWith(
+        'system/connection/test',
+        {
+          category: 'downloader',
+          type: 'qbittorrent',
+          name: 'QB',
+          config: expect.objectContaining({ host: 'http://qb.local:8080' }),
+        },
+        { feedback: 'silent', signal: expect.any(AbortSignal) },
+      ),
+    )
+    expect(await screen.findByText('连接成功')).toBeInTheDocument()
+    expect(screen.getByText('128 ms')).toBeInTheDocument()
+    expect(mocks.toastSuccess).toHaveBeenCalledWith('连接成功')
+  })
+
+  it('失败结果显示错误信息并可展开错误日志', async () => {
+    mocks.apiPost.mockResolvedValue({
+      connected: false,
+      elapsed_ms: 60,
+      error: {
+        error_type: 'ConnectionRefusedError',
+        message: '连接被拒绝',
+        stack: 'Traceback (most recent call last): ConnectionRefusedError',
+      },
+    })
+    await renderWithProviders(DownloaderInfoDialog, {
+      props: { modelValue: true, downloader: qbDownloader, downloaders: [qbDownloader] },
+      global: { stubs: { VDialogCloseBtn: true } },
+    })
+
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '测试连接' }))
+
+    expect(await screen.findByText('连接失败')).toBeInTheDocument()
+    expect(screen.getByText('连接被拒绝')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '错误日志' }))
+    expect(await screen.findByText('ConnectionRefusedError')).toBeInTheDocument()
+    expect(screen.getByText('Traceback (most recent call last): ConnectionRefusedError')).toBeInTheDocument()
+    expect(mocks.toastError).toHaveBeenCalledWith('连接失败')
+  })
+
+  it('网络异常时展示 NetworkError 错误日志', async () => {
+    mocks.apiPost.mockRejectedValue(new Error('Network Error'))
+    await renderWithProviders(DownloaderInfoDialog, {
+      props: { modelValue: true, downloader: qbDownloader, downloaders: [qbDownloader] },
+      global: { stubs: { VDialogCloseBtn: true } },
+    })
+
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: '测试连接' }))
+
+    expect(await screen.findByText('连接失败')).toBeInTheDocument()
+    expect(screen.getByText('Network Error')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '错误日志' }))
+    expect(await screen.findByText('NetworkError')).toBeInTheDocument()
+    expect(mocks.toastError).toHaveBeenCalledWith('连接失败')
   })
 })
 
